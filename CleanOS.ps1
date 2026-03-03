@@ -9,7 +9,7 @@
 .NOTES
     Version: 3.0.0
     License: MIT
-    Repository: https://github.com/YourUsername/CleanOS
+    Repository: https://github.com/T3Dhuli/CleanOS
 #>
 
 param(
@@ -23,7 +23,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 # ── Configuration ──────────────────────────────────────────────────────────────
 
 $Script:Version   = "3.0.0"
-$Script:RepoOwner = "YourUsername"
+$Script:RepoOwner = "T3Dhuli"
 $Script:RepoName  = "CleanOS"
 $Script:LogFile   = Join-Path $PSScriptRoot "CleanOS_log.txt"
 $Script:DataFile  = Join-Path $PSScriptRoot "CleanOS_data.json"

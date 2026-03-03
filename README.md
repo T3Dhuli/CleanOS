@@ -1,5 +1,10 @@
 # CleanOS
 
+[![Version](https://img.shields.io/badge/version-3.0.0-blue.svg)](https://github.com/T3Dhuli/CleanOS/releases)
+[![PowerShell](https://img.shields.io/badge/PowerShell-5.1+-5391FE.svg?logo=powershell&logoColor=white)](https://docs.microsoft.com/en-us/powershell/)
+[![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6.svg?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://github.com/T3Dhuli/CleanOS/blob/main/LICENSE)
+
 A safe, interactive Windows system cleaner with smart learning, community features, and Telegram alerts. One script, no install, no bloat.
 
 ```
@@ -29,18 +34,18 @@ CleanOS is a single PowerShell script that helps you reclaim disk space, find fo
 Open PowerShell and paste:
 
 ```powershell
-irm https://raw.githubusercontent.com/YourUsername/CleanOS/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/T3Dhuli/CleanOS/main/install.ps1 | iex
 ```
 
 ### Option B: Manual Download
 
-1. Download [CleanOS.ps1](https://raw.githubusercontent.com/YourUsername/CleanOS/main/CleanOS.ps1)
+1. Download [CleanOS.ps1](https://raw.githubusercontent.com/T3Dhuli/CleanOS/main/CleanOS.ps1)
 2. Right-click it and select **Run with PowerShell**
 
 ### Option C: Clone the Repo
 
 ```powershell
-git clone https://github.com/YourUsername/CleanOS.git
+git clone https://github.com/T3Dhuli/CleanOS.git
 cd CleanOS
 .\CleanOS.ps1
 ```
@@ -285,6 +290,11 @@ On every launch, CleanOS fetches the latest version from GitHub. If newer:
 | `CleanOS_data.json` | Learning data for Smart Insights (auto-created) |
 | `install.ps1` | One-liner installer |
 
+## Screenshots
+
+<!-- Add screenshots here -->
+*Screenshots coming soon — run CleanOS and see the magic for yourself!*
+
 ## Requirements
 
 - Windows 10 or Windows 11
@@ -294,3 +304,7 @@ On every launch, CleanOS fetches the latest version from GitHub. If newer:
 ## License
 
 MIT License. See [LICENSE](LICENSE) for details.
+
+## Author
+
+Built by **Dhanishtha** ([@T3Dhuli](https://github.com/T3Dhuli))

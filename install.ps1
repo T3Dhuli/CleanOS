@@ -3,12 +3,12 @@
     CleanOS Installer - Downloads CleanOS.ps1 and creates a desktop shortcut.
 .DESCRIPTION
     Run this script to install CleanOS on your system:
-      irm https://raw.githubusercontent.com/YourUsername/CleanOS/main/install.ps1 | iex
+      irm https://raw.githubusercontent.com/T3Dhuli/CleanOS/main/install.ps1 | iex
 #>
 
 $ErrorActionPreference = 'Stop'
 
-$repoUrl  = "https://raw.githubusercontent.com/YourUsername/CleanOS/main/CleanOS.ps1"
+$repoUrl  = "https://raw.githubusercontent.com/T3Dhuli/CleanOS/main/CleanOS.ps1"
 $desktop  = [Environment]::GetFolderPath("Desktop")
 $scriptDest = Join-Path $desktop "CleanOS.ps1"
 $shortcutPath = Join-Path $desktop "CleanOS.lnk"
