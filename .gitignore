@@ -5,6 +5,9 @@ CleanOS_log.txt
 # Self-update backups
 *.ps1.bak
 
+# Learning data (user-specific)
+CleanOS_data.json
+
 # OS files
 Thumbs.db
 Desktop.ini

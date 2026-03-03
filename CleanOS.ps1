@@ -7,7 +7,7 @@
 .PARAMETER Silent
     Run Quick Clean silently (no menu). Used by the scheduled task.
 .NOTES
-    Version: 1.1.0
+    Version: 2.0.0
     License: MIT
     Repository: https://github.com/YourUsername/CleanOS
 #>
@@ -22,10 +22,11 @@ $ErrorActionPreference = 'SilentlyContinue'
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 
-$Script:Version   = "1.1.0"
+$Script:Version   = "2.0.0"
 $Script:RepoOwner = "YourUsername"
 $Script:RepoName  = "CleanOS"
 $Script:LogFile   = Join-Path $PSScriptRoot "CleanOS_log.txt"
+$Script:DataFile  = Join-Path $PSScriptRoot "CleanOS_data.json"
 $Script:Separator = "─" * 60
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -76,10 +77,38 @@ function Get-FolderSize {
 }
 
 function Get-DiskFreeSpace {
-    $drive = (Get-Item $env:SystemDrive)
     $vol = Get-CimInstance -ClassName Win32_LogicalDisk |
         Where-Object { $_.DeviceID -eq $env:SystemDrive }
     return $vol.FreeSpace
+}
+
+# ── Data Persistence ──────────────────────────────────────────────────────────
+# CleanOS_data.json stores learning data across runs (dormant app history, etc.)
+
+function Get-CleanOSData {
+    if (Test-Path $Script:DataFile) {
+        try {
+            $json = Get-Content $Script:DataFile -Raw -ErrorAction Stop
+            return ($json | ConvertFrom-Json)
+        } catch {
+            Write-Log "Warning: Could not read data file, starting fresh."
+        }
+    }
+    # Return default structure
+    return [PSCustomObject]@{
+        scanHistory   = @()   # Array of { date, dormantApps[] }
+        totalRuns     = 0
+        lastCleanDate = $null
+    }
+}
+
+function Save-CleanOSData {
+    param($Data)
+    try {
+        $Data | ConvertTo-Json -Depth 10 | Out-File -FilePath $Script:DataFile -Encoding utf8 -Force
+    } catch {
+        Write-Log "Warning: Could not save data file: $_"
+    }
 }
 
 function Show-Banner {
@@ -1223,6 +1252,636 @@ function Invoke-ScheduleWeeklyClean {
     Write-Log "=== Schedule Weekly Clean Finished ==="
 }
 
+# ── Smart Insights (Learning System) ──────────────────────────────────────────
+
+function Invoke-SmartInsights {
+    Write-Host ""
+    Write-Host "  SMART INSIGHTS - Apps You Never Use" -ForegroundColor Green
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Log "=== Smart Insights Started ==="
+
+    $data = Get-CleanOSData
+    $dormantDays = 90
+    $now = Get-Date
+
+    # Scan current dormant apps (reuse logic from App Graveyard)
+    Write-Status "Scanning installed programs..." "Info"
+
+    $regPaths = @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )
+
+    $currentDormant = @()
+    foreach ($regPath in $regPaths) {
+        Get-ItemProperty $regPath -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -and $_.EstimatedSize } |
+            ForEach-Object {
+                $installDir = $_.InstallLocation
+                $lastUsed   = $null
+                $daysSince  = -1
+
+                if ($installDir -and (Test-Path $installDir)) {
+                    try {
+                        $recentFile = Get-ChildItem -Path $installDir -Recurse -Force -File -ErrorAction SilentlyContinue |
+                            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                        if ($recentFile) {
+                            $lastUsed  = $recentFile.LastWriteTime
+                            $daysSince = ($now - $lastUsed).Days
+                        }
+                    } catch {}
+                }
+                if (-not $lastUsed -and $_.InstallDate) {
+                    try {
+                        $lastUsed  = [DateTime]::ParseExact($_.InstallDate, "yyyyMMdd", $null)
+                        $daysSince = ($now - $lastUsed).Days
+                    } catch {}
+                }
+
+                if ($daysSince -ge $dormantDays) {
+                    $currentDormant += $_.DisplayName
+                }
+            }
+    }
+
+    # Record this scan in history
+    $scanEntry = [PSCustomObject]@{
+        date        = $now.ToString("yyyy-MM-dd HH:mm:ss")
+        dormantApps = $currentDormant
+    }
+
+    # Append to history, keep last 20 scans
+    $history = [System.Collections.ArrayList]@()
+    if ($data.scanHistory) {
+        foreach ($entry in $data.scanHistory) { [void]$history.Add($entry) }
+    }
+    [void]$history.Add($scanEntry)
+    if ($history.Count -gt 20) {
+        $history = [System.Collections.ArrayList]@($history | Select-Object -Last 20)
+    }
+
+    $data.scanHistory = @($history)
+    $data.totalRuns   = $data.totalRuns + 1
+    Save-CleanOSData $data
+
+    $totalScans = $history.Count
+    Write-Status "Scan #$($data.totalRuns) recorded. History: $totalScans scans on file." "Info"
+    Write-Host ""
+
+    if ($totalScans -lt 3) {
+        Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+        Write-Status "Need at least 3 scans to build confidence scores." "Warning"
+        Write-Status "Run this $( 3 - $totalScans ) more time(s) to unlock insights." "Info"
+        Write-Host ""
+        Write-Host "  Currently dormant ($dormantDays+ days): $($currentDormant.Count) apps" -ForegroundColor Yellow
+        if ($currentDormant.Count -gt 0) {
+            foreach ($name in ($currentDormant | Sort-Object) | Select-Object -First 10) {
+                Write-Host "    - $name" -ForegroundColor Gray
+            }
+            if ($currentDormant.Count -gt 10) {
+                Write-Host "    ... and $($currentDormant.Count - 10) more" -ForegroundColor DarkGray
+            }
+        }
+        Write-Log "=== Smart Insights Finished (insufficient data) ==="
+        return
+    }
+
+    # Build confidence scores: how many scans was each app seen as dormant?
+    $appCounts = @{}
+    foreach ($scan in $history) {
+        $dormantList = $scan.dormantApps
+        if (-not $dormantList) { continue }
+        foreach ($appName in $dormantList) {
+            if ($appCounts.ContainsKey($appName)) {
+                $appCounts[$appName]++
+            } else {
+                $appCounts[$appName] = 1
+            }
+        }
+    }
+
+    # Only show apps dormant in 3+ scans
+    $confident = $appCounts.GetEnumerator() |
+        Where-Object { $_.Value -ge 3 } |
+        Sort-Object Value -Descending
+
+    if ($confident.Count -eq 0) {
+        Write-Status "No apps have been consistently dormant across 3+ scans yet." "Info"
+        Write-Status "Currently dormant: $($currentDormant.Count) apps." "Info"
+        Write-Log "=== Smart Insights Finished (no confident results) ==="
+        return
+    }
+
+    Write-Host "  APPS YOU NEVER USE (confirmed across multiple scans)" -ForegroundColor White
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Host ""
+
+    $rank = 1
+    foreach ($entry in $confident) {
+        $appName   = $entry.Key
+        $seenCount = $entry.Value
+        $confidence = [math]::Round(($seenCount / $totalScans) * 100)
+        $isCurrentlyDormant = $currentDormant -contains $appName
+
+        # Get days since last used for this app
+        $dayStr = ""
+        foreach ($regPath in $regPaths) {
+            $reg = Get-ItemProperty $regPath -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -eq $appName } | Select-Object -First 1
+            if ($reg -and $reg.InstallLocation -and (Test-Path $reg.InstallLocation)) {
+                try {
+                    $rf = Get-ChildItem -Path $reg.InstallLocation -Recurse -Force -File -ErrorAction SilentlyContinue |
+                        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                    if ($rf) { $dayStr = "$((($now - $rf.LastWriteTime).Days)) days ago" }
+                } catch {}
+                break
+            }
+        }
+        if (-not $dayStr) { $dayStr = "unknown" }
+
+        $confColor = if ($confidence -ge 80) { "Red" } elseif ($confidence -ge 50) { "Yellow" } else { "Gray" }
+        $statusTag = if ($isCurrentlyDormant) { "DORMANT" } else { "was dormant" }
+
+        Write-Host ("  {0,-4}" -f "$rank.") -NoNewline -ForegroundColor White
+        Write-Host "$appName" -NoNewline -ForegroundColor White
+        Write-Host " — last used $dayStr " -NoNewline -ForegroundColor Gray
+        Write-Host "(seen dormant $seenCount/$totalScans scans, $confidence% confidence)" -ForegroundColor $confColor
+
+        Write-Log "Insight: $appName | $statusTag | $seenCount/$totalScans scans | $confidence%"
+        $rank++
+
+        if ($rank -gt 25) {
+            Write-Host "  ... and $($confident.Count - 25) more" -ForegroundColor DarkGray
+            break
+        }
+    }
+
+    Write-Host ""
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Host "  Confidence: Red = 80%+, Yellow = 50%+, Gray = building" -ForegroundColor Cyan
+    Write-Status "To uninstall: 'winget uninstall <name>' or Settings > Apps" "Info"
+    Write-Log "=== Smart Insights Finished ==="
+}
+
+# ── Duplicate File Finder ─────────────────────────────────────────────────────
+
+function Invoke-DuplicateFinder {
+    Write-Host ""
+    Write-Host "  DUPLICATE FILE FINDER" -ForegroundColor Green
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Log "=== Duplicate Finder Started ==="
+
+    # Only scan safe user folders — never system folders
+    $scanFolders = @(
+        [Environment]::GetFolderPath("MyDocuments"),
+        (Join-Path $env:USERPROFILE "Downloads"),
+        [Environment]::GetFolderPath("Desktop"),
+        [Environment]::GetFolderPath("MyPictures")
+    ) | Where-Object { $_ -and (Test-Path $_) }
+
+    Write-Status "Scanning: $($scanFolders -join ', ')" "Info"
+    Write-Status "Looking for files with identical name AND size..." "Info"
+    Write-Host ""
+
+    # Gather all files with name + size as the grouping key
+    $fileMap = @{}
+    $totalScanned = 0
+
+    foreach ($folder in $scanFolders) {
+        Get-ChildItem -Path $folder -Recurse -Force -File -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                $totalScanned++
+                if ($totalScanned % 500 -eq 0) {
+                    Write-Host "`r  Scanned $totalScanned files..." -NoNewline -ForegroundColor DarkGray
+                }
+                $key = "$($_.Name)|$($_.Length)"
+                if (-not $fileMap.ContainsKey($key)) {
+                    $fileMap[$key] = [System.Collections.ArrayList]@()
+                }
+                [void]$fileMap[$key].Add($_)
+            }
+    }
+    Write-Host "`r  Scanned $totalScanned files.                    " -ForegroundColor DarkGray
+
+    # Filter to only groups with 2+ files (actual duplicates)
+    $dupeGroups = $fileMap.GetEnumerator() | Where-Object { $_.Value.Count -ge 2 }
+
+    if ($dupeGroups.Count -eq 0) {
+        Write-Host ""
+        Write-Status "No duplicate files found. Your folders are clean!" "Success"
+        Write-Log "=== Duplicate Finder Finished (0 duplicates) ==="
+        return
+    }
+
+    # Sort groups by total wasted space (descending)
+    $sorted = $dupeGroups | ForEach-Object {
+        $files = $_.Value
+        $wastedBytes = ($files[0].Length) * ($files.Count - 1)  # All copies except one
+        [PSCustomObject]@{
+            Name       = $files[0].Name
+            FileSize   = $files[0].Length
+            Count      = $files.Count
+            WastedBytes = $wastedBytes
+            Files      = $files
+        }
+    } | Sort-Object WastedBytes -Descending
+
+    $totalWasted = ($sorted | Measure-Object -Property WastedBytes -Sum).Sum
+
+    Write-Host ""
+    Write-Host "  Found $($sorted.Count) duplicate groups ($totalScanned files scanned)" -ForegroundColor Cyan
+    Write-Host "  Total recoverable space: $(Format-Size $totalWasted)" -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+
+    # Display groups
+    $groupNum = 1
+    $allDeletable = [System.Collections.ArrayList]@()
+
+    foreach ($group in ($sorted | Select-Object -First 20)) {
+        Write-Host ""
+        Write-Host "  Group $groupNum: $($group.Name) ($(Format-Size $group.FileSize) x $($group.Count) copies)" -ForegroundColor White
+
+        # Sort files: newest first (the one to KEEP)
+        $sortedFiles = $group.Files | Sort-Object LastWriteTime -Descending
+        $first = $true
+
+        foreach ($file in $sortedFiles) {
+            $dateStr = $file.LastWriteTime.ToString("yyyy-MM-dd HH:mm")
+            $relPath = $file.FullName.Replace($env:USERPROFILE, "~")
+
+            if ($first) {
+                Write-Host "    KEEP   $dateStr  $relPath" -ForegroundColor Green
+                $first = $false
+            } else {
+                [void]$allDeletable.Add($file)
+                Write-Host "    DELETE $dateStr  $relPath" -ForegroundColor Red
+            }
+        }
+
+        Write-Log "Duplicate group: $($group.Name) x$($group.Count), wasted $(Format-Size $group.WastedBytes)"
+        $groupNum++
+    }
+
+    if ($sorted.Count -gt 20) {
+        Write-Host ""
+        Write-Host "  ... and $($sorted.Count - 20) more groups" -ForegroundColor DarkGray
+    }
+
+    # Offer to delete
+    if ($allDeletable.Count -gt 0) {
+        Write-Host ""
+        Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+        Write-Host "  $($allDeletable.Count) duplicate files can be removed to free $(Format-Size $totalWasted)" -ForegroundColor Yellow
+        Write-Host ""
+        $answer = Read-Host "  Delete all duplicates (keeping newest of each)? (Y/N)"
+
+        if ($answer -match '^[Yy]') {
+            $deleted = 0
+            $freedBytes = 0
+            foreach ($file in $allDeletable) {
+                try {
+                    $freedBytes += $file.Length
+                    Remove-Item $file.FullName -Force -ErrorAction Stop
+                    $deleted++
+                } catch {
+                    Write-Status "Could not delete: $($file.Name) — $_" "Warning"
+                }
+            }
+            Write-Host ""
+            Write-Status "Deleted $deleted files, freed $(Format-Size $freedBytes)" "Success"
+            Write-Log "Deleted $deleted duplicate files, freed $(Format-Size $freedBytes)"
+        } else {
+            Write-Status "No files deleted." "Info"
+        }
+    }
+
+    Write-Log "=== Duplicate Finder Finished ==="
+}
+
+# ── Large Forgotten Files ─────────────────────────────────────────────────────
+
+function Invoke-LargeFileScan {
+    Write-Host ""
+    Write-Host "  LARGE FORGOTTEN FILES" -ForegroundColor Green
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Log "=== Large Forgotten Files Started ==="
+
+    $minSizeMB  = 100
+    $staleDays  = 180
+
+    Write-Status "Finding files larger than ${minSizeMB}MB not accessed in ${staleDays}+ days..." "Info"
+
+    # Scan user profile folders (skip AppData internals, system folders)
+    $scanRoot = $env:USERPROFILE
+    $skipFolders = @("AppData", ".nuget", ".gradle", ".dotnet", ".vscode", "node_modules")
+    $cutoff = (Get-Date).AddDays(-$staleDays)
+
+    $largeFiles = [System.Collections.ArrayList]@()
+    $scanned = 0
+
+    Get-ChildItem -Path $scanRoot -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notin $skipFolders } |
+        ForEach-Object {
+            Get-ChildItem -Path $_.FullName -Recurse -Force -File -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $scanned++
+                    if ($scanned % 1000 -eq 0) {
+                        Write-Host "`r  Scanned $scanned files..." -NoNewline -ForegroundColor DarkGray
+                    }
+                    $_.Length -ge ($minSizeMB * 1MB) -and $_.LastAccessTime -lt $cutoff
+                } |
+                ForEach-Object {
+                    [void]$largeFiles.Add($_)
+                }
+        }
+
+    Write-Host "`r  Scanned $scanned files.                         " -ForegroundColor DarkGray
+    Write-Host ""
+
+    if ($largeFiles.Count -eq 0) {
+        Write-Status "No large forgotten files found. Nice!" "Success"
+        Write-Log "=== Large Forgotten Files Finished (0 found) ==="
+        return
+    }
+
+    $sorted = $largeFiles | Sort-Object Length -Descending
+    $totalReclaimable = ($sorted | Measure-Object -Property Length -Sum).Sum
+
+    Write-Host ("  {0,-4} {1,10} {2,-12} {3}" -f "#", "Size", "Last Access", "Location") -ForegroundColor White
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+
+    $num = 1
+    foreach ($file in $sorted) {
+        $sizeStr = (Format-Size $file.Length).PadLeft(10)
+        $dateStr = $file.LastAccessTime.ToString("yyyy-MM-dd")
+        $relPath = $file.FullName.Replace($env:USERPROFILE, "~")
+        if ($relPath.Length -gt 60) { $relPath = "..." + $relPath.Substring($relPath.Length - 57) }
+
+        $sizeColor = if ($file.Length -ge 1GB) { "Red" } elseif ($file.Length -ge 500MB) { "Yellow" } else { "White" }
+
+        Write-Host ("  {0,-4} " -f "$num.") -NoNewline -ForegroundColor White
+        Write-Host "$sizeStr " -NoNewline -ForegroundColor $sizeColor
+        Write-Host "$($dateStr.PadRight(12)) " -NoNewline -ForegroundColor Gray
+        Write-Host $relPath -ForegroundColor White
+
+        Write-Log "Large file #$num: $(Format-Size $file.Length) | $dateStr | $($file.FullName)"
+        $num++
+
+        if ($num -gt 30) {
+            Write-Host "  ... and $($sorted.Count - 30) more files" -ForegroundColor DarkGray
+            break
+        }
+    }
+
+    Write-Host ""
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Host "  Total: $($sorted.Count) files, $(Format-Size $totalReclaimable) recoverable" -ForegroundColor Cyan
+
+    # Interactive delete one-by-one
+    Write-Host ""
+    Write-Host "  Type a number to delete that file, or press Enter to go back." -ForegroundColor White
+    Write-Host ""
+
+    while ($true) {
+        $input = Read-Host "  Delete file #"
+        if ([string]::IsNullOrWhiteSpace($input)) { break }
+
+        $pick = 0
+        if (-not [int]::TryParse($input, [ref]$pick)) {
+            Write-Status "Enter a valid number, or press Enter to go back." "Warning"
+            continue
+        }
+
+        if ($pick -lt 1 -or $pick -gt $sorted.Count) {
+            Write-Status "No file #$pick. Valid range: 1-$($sorted.Count)" "Warning"
+            continue
+        }
+
+        $target = $sorted[$pick - 1]
+        Write-Host ""
+        Write-Host "  File: $($target.FullName)" -ForegroundColor Yellow
+        Write-Host "  Size: $(Format-Size $target.Length) | Last accessed: $($target.LastAccessTime.ToString('yyyy-MM-dd'))" -ForegroundColor Gray
+        $confirm = Read-Host "  Delete permanently? (Y/N)"
+
+        if ($confirm -match '^[Yy]') {
+            try {
+                Remove-Item $target.FullName -Force -ErrorAction Stop
+                Write-Status "Deleted: $($target.Name) ($(Format-Size $target.Length) freed)" "Success"
+                Write-Log "Deleted large file: $($target.FullName) ($(Format-Size $target.Length))"
+            } catch {
+                Write-Status "Could not delete: $_" "Error"
+            }
+        } else {
+            Write-Status "Skipped." "Info"
+        }
+        Write-Host ""
+    }
+
+    Write-Log "=== Large Forgotten Files Finished ==="
+}
+
+# ── Disk Health Score ─────────────────────────────────────────────────────────
+
+function Invoke-HealthScore {
+    Write-Host ""
+    Write-Host "  DISK HEALTH SCORE" -ForegroundColor Green
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Log "=== Health Score Started ==="
+
+    Write-Status "Calculating your system health..." "Info"
+    Write-Host ""
+
+    $penalties = @()
+    $totalScore = 100
+
+    # ── Factor 1: Disk space free (0-35 points) ──
+    $disk = Get-CimInstance -ClassName Win32_LogicalDisk |
+        Where-Object { $_.DeviceID -eq $env:SystemDrive }
+    $freePct = [math]::Round(($disk.FreeSpace / $disk.Size) * 100, 1)
+
+    if ($freePct -ge 30) {
+        $diskScore = 35
+    } elseif ($freePct -ge 20) {
+        $diskScore = 28
+    } elseif ($freePct -ge 10) {
+        $diskScore = 18
+        $penalties += "Low disk space ($freePct% free) — run Quick Clean or Developer Clean"
+    } elseif ($freePct -ge 5) {
+        $diskScore = 8
+        $penalties += "Very low disk space ($freePct% free) — urgent cleanup needed"
+    } else {
+        $diskScore = 0
+        $penalties += "CRITICAL: Disk almost full ($freePct% free)"
+    }
+
+    # ── Factor 2: Dormant apps (0-25 points) ──
+    $dormantDays = 90
+    $now = Get-Date
+    $dormantCount = 0
+
+    $regPaths = @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )
+    foreach ($regPath in $regPaths) {
+        Get-ItemProperty $regPath -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -and $_.InstallLocation -and (Test-Path $_.InstallLocation) } |
+            ForEach-Object {
+                try {
+                    $rf = Get-ChildItem -Path $_.InstallLocation -Recurse -Force -File -ErrorAction SilentlyContinue |
+                        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                    if ($rf -and ($now - $rf.LastWriteTime).Days -ge $dormantDays) {
+                        $dormantCount++
+                    }
+                } catch {}
+            }
+    }
+
+    if ($dormantCount -eq 0) {
+        $appScore = 25
+    } elseif ($dormantCount -le 3) {
+        $appScore = 20
+    } elseif ($dormantCount -le 8) {
+        $appScore = 13
+        $penalties += "$dormantCount dormant apps installed — check App Graveyard"
+    } elseif ($dormantCount -le 15) {
+        $appScore = 6
+        $penalties += "$dormantCount dormant apps hogging space — review with App Graveyard"
+    } else {
+        $appScore = 0
+        $penalties += "$dormantCount dormant apps — major bloat, run App Graveyard"
+    }
+
+    # ── Factor 3: Temp file accumulation (0-25 points) ──
+    $tempSize = 0
+    $tempSize += Get-FolderSize $env:TEMP
+    $tempSize += Get-FolderSize "$env:SystemRoot\Temp"
+    $tempSize += Get-FolderSize "$env:LOCALAPPDATA\Microsoft\Windows\INetCache"
+
+    $tempMB = [math]::Round($tempSize / 1MB)
+
+    if ($tempMB -lt 200) {
+        $tempScore = 25
+    } elseif ($tempMB -lt 500) {
+        $tempScore = 20
+    } elseif ($tempMB -lt 1000) {
+        $tempScore = 13
+        $penalties += "$(Format-Size $tempSize) of temp files — run Quick Clean"
+    } elseif ($tempMB -lt 3000) {
+        $tempScore = 6
+        $penalties += "$(Format-Size $tempSize) of temp files accumulated"
+    } else {
+        $tempScore = 0
+        $penalties += "$(Format-Size $tempSize) of temp junk — overdue for cleanup"
+    }
+
+    # ── Factor 4: Startup program count (0-15 points) ──
+    $startupCount = 0
+    $regKeys = @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"
+    )
+    foreach ($key in $regKeys) {
+        if (Test-Path $key) {
+            $props = Get-ItemProperty $key -ErrorAction SilentlyContinue
+            $startupCount += ($props.PSObject.Properties | Where-Object {
+                $_.Name -notin @("PSPath","PSParentPath","PSChildName","PSDrive","PSProvider")
+            }).Count
+        }
+    }
+    # Also count startup folder items
+    @([Environment]::GetFolderPath("Startup"),
+      "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup") |
+        Where-Object { Test-Path $_ } |
+        ForEach-Object {
+            $startupCount += (Get-ChildItem -Path $_ -File -ErrorAction SilentlyContinue).Count
+        }
+
+    if ($startupCount -le 5) {
+        $startupScore = 15
+    } elseif ($startupCount -le 10) {
+        $startupScore = 12
+    } elseif ($startupCount -le 15) {
+        $startupScore = 8
+        $penalties += "$startupCount startup programs — slowing boot time"
+    } elseif ($startupCount -le 25) {
+        $startupScore = 4
+        $penalties += "$startupCount startup programs — use Startup Manager to trim"
+    } else {
+        $startupScore = 0
+        $penalties += "$startupCount startup programs — severely impacting boot time"
+    }
+
+    # ── Calculate final score ──
+    $totalScore = $diskScore + $appScore + $tempScore + $startupScore
+
+    # Letter grade
+    $grade = switch ($true) {
+        ($totalScore -ge 90) { "A" }
+        ($totalScore -ge 80) { "B" }
+        ($totalScore -ge 65) { "C" }
+        ($totalScore -ge 50) { "D" }
+        default              { "F" }
+    }
+    $gradeColor = switch ($grade) {
+        "A" { "Green" }
+        "B" { "Green" }
+        "C" { "Yellow" }
+        "D" { "Yellow" }
+        "F" { "Red" }
+    }
+
+    # Display the big score
+    Write-Host "  ┌───────────────────────────────────┐" -ForegroundColor $gradeColor
+    Write-Host "  │                                   │" -ForegroundColor $gradeColor
+    Write-Host ("  │     HEALTH SCORE:  {0}/100  ({1})     │" -f $totalScore.ToString().PadLeft(3), $grade) -ForegroundColor $gradeColor
+    Write-Host "  │                                   │" -ForegroundColor $gradeColor
+    Write-Host "  └───────────────────────────────────┘" -ForegroundColor $gradeColor
+    Write-Host ""
+
+    # Breakdown
+    Write-Host "  SCORE BREAKDOWN" -ForegroundColor White
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+
+    $factors = @(
+        @{ Name = "Disk Space Free ($freePct%)"; Score = $diskScore; Max = 35 },
+        @{ Name = "Dormant Apps ($dormantCount found)"; Score = $appScore; Max = 25 },
+        @{ Name = "Temp Files ($(Format-Size $tempSize))"; Score = $tempScore; Max = 25 },
+        @{ Name = "Startup Programs ($startupCount)"; Score = $startupScore; Max = 15 }
+    )
+
+    foreach ($f in $factors) {
+        $pct = [math]::Round(($f.Score / $f.Max) * 100)
+        $barLen = 20
+        $filled = [math]::Round($pct / 100 * $barLen)
+        $empty  = $barLen - $filled
+        $bar    = ("█" * $filled) + ("░" * $empty)
+        $color  = if ($pct -ge 80) { "Green" } elseif ($pct -ge 50) { "Yellow" } else { "Red" }
+
+        Write-Host ("    [{0}] {1}/{2}  {3}" -f $bar, $f.Score, $f.Max, $f.Name) -ForegroundColor $color
+    }
+
+    # Show what's dragging score down
+    if ($penalties.Count -gt 0) {
+        Write-Host ""
+        Write-Host "  WHAT'S DRAGGING YOUR SCORE DOWN" -ForegroundColor White
+        Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+        foreach ($p in $penalties) {
+            Write-Host "    - $p" -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host ""
+        Write-Host "  Your system is in great shape!" -ForegroundColor Green
+    }
+
+    Write-Host ""
+    Write-Log "Health Score: $totalScore/100 ($grade) | Disk=$diskScore App=$appScore Temp=$tempScore Startup=$startupScore"
+    Write-Log "=== Health Score Finished ==="
+}
+
 # ── Main Menu ──────────────────────────────────────────────────────────────────
 
 function Show-Menu {
@@ -1247,8 +1906,17 @@ function Show-Menu {
     Write-Host "View and disable startup programs" -ForegroundColor Gray
     Write-Host "    8.  Schedule Weekly     " -NoNewline -ForegroundColor DarkCyan
     Write-Host "Auto Quick Clean every Sunday at 9 AM" -ForegroundColor Gray
+    Write-Host "  ── Smart (v2.0) ──────────────────────────────────────────" -ForegroundColor DarkGray
+    Write-Host "    9.  Smart Insights      " -NoNewline -ForegroundColor White
+    Write-Host "AI learning: apps you never use" -ForegroundColor Gray
+    Write-Host "   10.  Duplicate Finder    " -NoNewline -ForegroundColor White
+    Write-Host "Find & remove duplicate files" -ForegroundColor Gray
+    Write-Host "   11.  Forgotten Files     " -NoNewline -ForegroundColor White
+    Write-Host "Large files untouched for 180+ days" -ForegroundColor Gray
+    Write-Host "   12.  Health Score        " -NoNewline -ForegroundColor White
+    Write-Host "Rate your system 0-100 with grade" -ForegroundColor Gray
     Write-Host "  ──────────────────────────────────────────────────────────" -ForegroundColor DarkGray
-    Write-Host "    9.  Exit" -ForegroundColor DarkGray
+    Write-Host "    0.  Exit" -ForegroundColor DarkGray
     Write-Host ""
 }
 
@@ -1269,26 +1937,30 @@ function Start-CleanOS {
 
     while ($true) {
         Show-Menu
-        $choice = Read-Host "  Enter choice (1-9)"
+        $choice = Read-Host "  Enter choice (0-12)"
         Write-Host ""
 
         switch ($choice) {
-            "1" { Invoke-QuickClean }
-            "2" { Invoke-DevClean }
-            "3" { Invoke-DeepScan }
-            "4" { Invoke-FullReport }
-            "5" { Invoke-SystemInfo }
-            "6" { Invoke-AppGraveyardScan }
-            "7" { Invoke-StartupScan }
-            "8" { Invoke-ScheduleWeeklyClean }
-            "9" {
+            "1"  { Invoke-QuickClean }
+            "2"  { Invoke-DevClean }
+            "3"  { Invoke-DeepScan }
+            "4"  { Invoke-FullReport }
+            "5"  { Invoke-SystemInfo }
+            "6"  { Invoke-AppGraveyardScan }
+            "7"  { Invoke-StartupScan }
+            "8"  { Invoke-ScheduleWeeklyClean }
+            "9"  { Invoke-SmartInsights }
+            "10" { Invoke-DuplicateFinder }
+            "11" { Invoke-LargeFileScan }
+            "12" { Invoke-HealthScore }
+            "0"  {
                 Write-Status "Thanks for using CleanOS. Stay clean!" "Success"
                 Write-Log "=== CleanOS exited ==="
                 Write-Host ""
                 return
             }
             default {
-                Write-Status "Invalid choice. Enter a number 1-9." "Warning"
+                Write-Status "Invalid choice. Enter 0-12." "Warning"
             }
         }
 

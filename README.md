@@ -1,6 +1,6 @@
 # CleanOS
 
-A safe, interactive Windows system cleaner. One script, no install, no bloat.
+A safe, interactive Windows system cleaner with smart learning. One script, no install, no bloat.
 
 ```
    ██████╗██╗     ███████╗ █████╗ ███╗   ██╗ ██████╗ ███████╗
@@ -13,12 +13,13 @@ A safe, interactive Windows system cleaner. One script, no install, no bloat.
 
 ## What It Does
 
-CleanOS is a single PowerShell script that helps you reclaim disk space by cleaning temp files, browser caches, developer tool caches, and more. It shows you exactly what it's doing and how much space it freed.
+CleanOS is a single PowerShell script that helps you reclaim disk space, find forgotten files, manage startup programs, and understand your system's health. It gets smarter the more you use it.
 
 - No installation required
 - No third-party dependencies
-- No registry modifications
+- No registry modifications (except the startup entries you choose to disable)
 - Self-updating — checks GitHub for new versions on launch
+- Smart learning — tracks patterns across runs in `CleanOS_data.json`
 - Everything logged to `CleanOS_log.txt`
 
 ## Quick Start
@@ -30,8 +31,6 @@ Open PowerShell and paste:
 ```powershell
 irm https://raw.githubusercontent.com/YourUsername/CleanOS/main/install.ps1 | iex
 ```
-
-This downloads CleanOS to your Desktop and creates a shortcut.
 
 ### Option B: Manual Download
 
@@ -48,7 +47,7 @@ cd CleanOS
 
 ## Running as Administrator
 
-CleanOS needs Administrator privileges to clean system temp files and caches. It will automatically prompt for elevation when you run it.
+CleanOS needs Administrator privileges. It will automatically prompt for elevation when you run it.
 
 **To run manually as Administrator:**
 
@@ -63,24 +62,29 @@ CleanOS needs Administrator privileges to clean system temp files and caches. It
 ## Menu Options
 
 ```
-── Clean ───────────────────────────────────────
+── Clean ───────────────────────────────────────────
   1.  Quick Clean          Temp files, browser cache, recycle bin
   2.  Developer Clean      npm, pip, NuGet, Gradle, Docker prune
-── Analyze ─────────────────────────────────────
+── Analyze ─────────────────────────────────────────
   3.  Deep Scan            Top 20 folders eating disk space
   4.  Full Report          Disk usage overview and reclaimable space
   5.  System Info          OS version, uptime, drive health
-── Manage ──────────────────────────────────────
+── Manage ──────────────────────────────────────────
   6.  App Graveyard        Installed apps by size, find dormant software
   7.  Startup Manager      View and disable startup programs
   8.  Schedule Weekly      Auto Quick Clean every Sunday at 9 AM
-────────────────────────────────────────────────
-  9.  Exit
+── Smart (v2.0) ────────────────────────────────────
+  9.  Smart Insights       Learning: apps you never use
+ 10.  Duplicate Finder     Find & remove duplicate files
+ 11.  Forgotten Files      Large files untouched for 180+ days
+ 12.  Health Score         Rate your system 0-100 with grade
+────────────────────────────────────────────────────
+  0.  Exit
 ```
 
 ### 1. Quick Clean
 
-The safest option. Cleans common junk that builds up over time:
+The safest option. Cleans common junk:
 
 | Target | What Gets Cleaned |
 |---|---|
@@ -93,131 +97,138 @@ The safest option. Cleans common junk that builds up over time:
 
 ### 2. Developer Clean
 
-Clears caches from development tools. Safe to run — these tools will re-download what they need:
+Clears caches from development tools. Safe to run — tools re-download what they need:
 
 | Target | What Gets Cleaned |
 |---|---|
-| npm | `npm-cache` folder (runs `npm cache clean --force`) |
+| npm | `npm-cache` folder |
 | pip | pip download cache |
 | NuGet | NuGet v3 package cache |
 | Gradle | Gradle build caches |
-| Docker | Unused containers, images, networks (`docker system prune`) |
+| Docker | Unused containers, images, networks |
 | Windows Installer | Orphaned patch cache files |
 
 ### 3. Deep Scan
 
-Read-only. Scans your system drive and shows the **top 20 largest folders**, color-coded:
-
-- **Red** — 10 GB or larger
-- **Yellow** — 1 GB or larger
-- **White** — Under 1 GB
+Read-only. Shows the **top 20 largest folders** on your system drive, color-coded by size.
 
 ### 4. Full Report
 
-A comprehensive overview: disk usage per drive with visual progress bars, reclaimable space estimates for each cache category. Nothing is deleted.
+Disk usage per drive with visual progress bars, reclaimable space estimates per cache category. Nothing deleted.
 
 ### 5. System Info
 
-Quick snapshot of your system: OS version, CPU, RAM, uptime, and drive health bars.
+OS version, CPU, RAM, uptime, and drive health bars.
 
 ### 6. App Graveyard
 
-Lists every installed program sorted by disk usage (largest first):
-
-| Column | Description |
-|---|---|
-| **Size** | Estimated disk space used |
-| **Last Used** | Most recent file modification in the app's install folder |
-| **Status** | `DORMANT` if not used in 90+ days, `Active` otherwise |
-
-- Scans both traditional desktop apps and Microsoft Store apps
-- Color-coded by size: **Red** = 1 GB+, **Yellow** = 100 MB+
-- Nothing is uninstalled — this is a read-only scan
-- Use `winget uninstall <name>` or **Settings > Apps** to remove dormant apps
+Lists every installed program sorted by size with last-used dates and **DORMANT** tagging for apps untouched in 90+ days. Read-only — nothing is uninstalled.
 
 ### 7. Startup Manager
 
-Lists all programs that run at Windows startup, then lets you **disable them interactively**:
+Lists all startup programs, then lets you **disable them interactively** by typing a number:
 
 | Verdict | Meaning | Can Disable? |
 |---|---|---|
-| **SAFE** (yellow) | Non-essential apps (Steam, Discord, Spotify, etc.) | Yes |
-| **UNKNOWN** (gray) | Not recognized — research before disabling | Yes (with confirmation) |
-| **KEEP** (green) | Antivirus, drivers, audio, system components | **Blocked** |
-
-Sources scanned:
-- Registry `Run` keys (HKLM, HKCU, WOW6432Node)
-- User and system Startup folders
-- Task Scheduler logon triggers
-
-After the list is shown, type a number to disable that entry:
-- **Registry entries** are removed from the Run key
-- **Startup folder shortcuts** are moved to a `_CleanOS_Disabled` subfolder
-- **Scheduled tasks** are disabled (not deleted)
-- **KEEP items cannot be disabled** — CleanOS refuses to touch antivirus, drivers, or system components
+| **SAFE** (yellow) | Non-essential apps (Steam, Discord, etc.) | Yes |
+| **UNKNOWN** (gray) | Not recognized — research first | Yes (with confirmation) |
+| **KEEP** (green) | Antivirus, drivers, system components | **Blocked** |
 
 ### 8. Schedule Weekly Clean
 
-Creates a Windows Task Scheduler entry:
+Creates a Task Scheduler entry: Quick Clean every **Sunday at 9 AM**, silent, background, logs to `CleanOS_log.txt`.
 
-| Setting | Value |
-|---|---|
-| Task name | `CleanOS Weekly Clean` |
-| Schedule | Every Sunday at 9:00 AM |
-| Action | Quick Clean (silent mode) |
-| Window | Hidden (no popup) |
-| Battery | Runs even on battery |
-| Log | Results written to `CleanOS_log.txt` |
+### 9. Smart Insights (v2.0)
 
-Re-running this option lets you remove and recreate the schedule.
+The learning system. Each time you run this, CleanOS records which apps are dormant and stores the history in `CleanOS_data.json`.
 
-### 9. Exit
+After **3+ scans**, it shows confidence-scored recommendations:
 
-Exits CleanOS. All actions are logged to `CleanOS_log.txt`.
+```
+  1.  Discord — last used 47 days ago (seen dormant 3/3 scans, 100% confidence)
+  2.  Adobe Reader — last used 112 days ago (seen dormant 5/6 scans, 83% confidence)
+```
+
+The more you scan, the more accurate it gets. Data persists across sessions.
+
+### 10. Duplicate Finder (v2.0)
+
+Scans **Documents, Downloads, Desktop, and Pictures** for files with identical names AND identical sizes:
+
+- Groups duplicates, shows which to keep (newest) and which to delete
+- Shows total recoverable space before asking
+- Never touches system folders
+- You choose: delete all duplicates at once, or skip
+
+### 11. Forgotten Files (v2.0)
+
+Finds files **larger than 100 MB** that haven't been accessed in **180+ days**:
+
+- Scans your user profile (skips AppData and system internals)
+- Shows size, last access date, and location
+- Interactive: type a number to delete that file, with confirmation
+- Each deletion is individual — no bulk delete
+
+### 12. Health Score (v2.0)
+
+Calculates a **0-100 score** with a letter grade based on four factors:
+
+| Factor | Max Points | What It Measures |
+|---|---|---|
+| Disk Space Free | 35 | % free space on system drive |
+| Dormant Apps | 25 | Number of apps not used in 90+ days |
+| Temp File Buildup | 25 | Size of temp/cache folders |
+| Startup Programs | 15 | Number of programs running at boot |
+
+```
+  ┌───────────────────────────────────┐
+  │                                   │
+  │     HEALTH SCORE:   82/100  (B)   │
+  │                                   │
+  └───────────────────────────────────┘
+```
+
+Shows a progress bar for each factor and lists what's dragging your score down.
 
 ## Auto-Update
 
-On every launch, CleanOS fetches the latest `CleanOS.ps1` from GitHub and compares the version number. If a newer version exists:
+On every launch, CleanOS fetches the latest version from GitHub. If newer:
 
 ```
   ┌─────────────────────────────────────────┐
   │         Update available!                │
-  │  Current: v1.1.0                         │
-  │  Latest:  v1.2.0                         │
+  │  Current: v2.0.0                         │
+  │  Latest:  v2.1.0                         │
   └─────────────────────────────────────────┘
 
   Download now? (Y/N)
 ```
 
-- **Y** — backs up current script to `.bak`, downloads the new version, restarts
-- **N** — skips the update, continues normally
-- **Offline** — check is silently skipped
+- **Y** — backs up to `.bak`, downloads new version, restarts
+- **N** — skips, continues normally
+- **Offline** — silently skipped
 
 ## Safety Notes
 
-- **No system files are touched.** CleanOS only targets known safe cache and temp locations.
-- **Temp files are filtered by age.** Only files older than 24 hours are removed, so active processes aren't disrupted.
-- **Browser caches regenerate automatically.** You may notice slightly slower page loads on the first visit after cleaning.
-- **Developer caches regenerate on next use.** Running `npm install`, `pip install`, etc. will re-download needed packages.
-- **Deep Scan is read-only.** It reports folder sizes but doesn't delete anything.
-- **Everything is logged.** Check `CleanOS_log.txt` for a full record of what was done.
-- **Startup Manager protects critical items.** Antivirus, drivers, and system components are marked KEEP and cannot be disabled. Unknown items require explicit confirmation.
-- **Startup disables are non-destructive.** Registry entries are removed (not backed up — they're recreated next time you run the app). Startup folder shortcuts are moved to `_CleanOS_Disabled`, not deleted.
-- **Scheduled task is removable.** Re-run option 8 to remove and optionally recreate the schedule.
-- **Auto-update is optional.** You can decline updates. A backup (`.bak`) is kept before overwriting.
-- **Minimal network use.** CleanOS only contacts GitHub for update checks and Docker's local daemon for prune.
+- **No system files are touched.** Only known safe cache and temp locations.
+- **Temp files filtered by age.** Only files older than 24 hours are removed.
+- **Browser/developer caches regenerate** automatically on next use.
+- **Deep Scan, Full Report, System Info, App Graveyard, Smart Insights, and Health Score are read-only.**
+- **Startup Manager protects critical items.** Antivirus, drivers, and system components are blocked from disable.
+- **Duplicate Finder only scans user folders** (Documents, Downloads, Desktop, Pictures). Never system folders.
+- **Forgotten Files requires individual confirmation** for each deletion. No bulk delete.
+- **Learning data is local.** `CleanOS_data.json` stays on your machine and is never uploaded.
+- **Auto-update is optional.** You can decline. A `.bak` backup is kept.
+- **Minimal network use.** Only contacts GitHub for update checks.
 
-## Logging
+## Files
 
-Every action is logged with a timestamp to `CleanOS_log.txt` in the same folder as the script:
-
-```
-2025-01-15 10:30:45  [+] Running as Administrator.
-2025-01-15 10:30:45  === Quick Clean Started ===
-2025-01-15 10:30:46  [*] Estimated reclaimable space: 2.34 GB
-2025-01-15 10:30:48  [+] Removed 847 temp files.
-...
-```
+| File | Purpose |
+|---|---|
+| `CleanOS.ps1` | The main script |
+| `CleanOS_log.txt` | Timestamped log of all actions (auto-created) |
+| `CleanOS_data.json` | Learning data for Smart Insights (auto-created) |
+| `install.ps1` | One-liner installer |
 
 ## Requirements
 
