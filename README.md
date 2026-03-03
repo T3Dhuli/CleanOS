@@ -62,6 +62,22 @@ CleanOS needs Administrator privileges to clean system temp files and caches. It
 
 ## Menu Options
 
+```
+── Clean ───────────────────────────────────────
+  1.  Quick Clean          Temp files, browser cache, recycle bin
+  2.  Developer Clean      npm, pip, NuGet, Gradle, Docker prune
+── Analyze ─────────────────────────────────────
+  3.  Deep Scan            Top 20 folders eating disk space
+  4.  Full Report          Disk usage overview and reclaimable space
+  5.  System Info          OS version, uptime, drive health
+── Manage ──────────────────────────────────────
+  6.  App Graveyard        Installed apps by size, find dormant software
+  7.  Startup Manager      View and disable startup programs
+  8.  Schedule Weekly      Auto Quick Clean every Sunday at 9 AM
+────────────────────────────────────────────────
+  9.  Exit
+```
+
 ### 1. Quick Clean
 
 The safest option. Cleans common junk that builds up over time:
@@ -90,80 +106,92 @@ Clears caches from development tools. Safe to run — these tools will re-downlo
 
 ### 3. Deep Scan
 
-Doesn't delete anything. Scans your system drive and shows the **top 20 largest folders**, color-coded by size:
+Read-only. Scans your system drive and shows the **top 20 largest folders**, color-coded:
 
 - **Red** — 10 GB or larger
 - **Yellow** — 1 GB or larger
 - **White** — Under 1 GB
 
-Use this to find what's eating your disk space before deciding what to clean.
-
 ### 4. Full Report
 
-A comprehensive overview of your system:
+A comprehensive overview: disk usage per drive with visual progress bars, reclaimable space estimates for each cache category. Nothing is deleted.
 
-- **Disk usage** per drive with visual progress bars
-- **Reclaimable space** estimates for each cache category
-- **System info** (OS version, uptime, build number)
+### 5. System Info
 
-Nothing is deleted. This is a read-only report.
+Quick snapshot of your system: OS version, CPU, RAM, uptime, and drive health bars.
 
-### 5. App Graveyard
+### 6. App Graveyard
 
-Lists every installed program on your system, sorted by disk usage (largest first):
+Lists every installed program sorted by disk usage (largest first):
+
+| Column | Description |
+|---|---|
+| **Size** | Estimated disk space used |
+| **Last Used** | Most recent file modification in the app's install folder |
+| **Status** | `DORMANT` if not used in 90+ days, `Active` otherwise |
 
 - Scans both traditional desktop apps and Microsoft Store apps
-- Color-coded: **Red** = 1 GB+, **Yellow** = 100 MB+, **White** = under 100 MB
-- Shows app name, version, and estimated size
+- Color-coded by size: **Red** = 1 GB+, **Yellow** = 100 MB+
 - Nothing is uninstalled — this is a read-only scan
+- Use `winget uninstall <name>` or **Settings > Apps** to remove dormant apps
 
-Use this to identify bloatware or forgotten apps you can uninstall through Settings or `winget uninstall`.
+### 7. Startup Manager
 
-### 6. Startup Programs
+Lists all programs that run at Windows startup, then lets you **disable them interactively**:
 
-Shows everything that runs when Windows starts, and tells you what's safe to disable:
-
-| Verdict | Meaning |
-|---|---|
-| **SAFE** (yellow) | Non-essential apps — disabling won't cause issues |
-| **KEEP** (green) | Drivers, security, audio — leave these enabled |
-| **UNKNOWN** (gray) | Research before disabling |
+| Verdict | Meaning | Can Disable? |
+|---|---|---|
+| **SAFE** (yellow) | Non-essential apps (Steam, Discord, Spotify, etc.) | Yes |
+| **UNKNOWN** (gray) | Not recognized — research before disabling | Yes (with confirmation) |
+| **KEEP** (green) | Antivirus, drivers, audio, system components | **Blocked** |
 
 Sources scanned:
-- Registry `Run` keys (HKLM and HKCU)
-- Startup folders
+- Registry `Run` keys (HKLM, HKCU, WOW6432Node)
+- User and system Startup folders
 - Task Scheduler logon triggers
 
-To disable items: open **Task Manager > Startup tab**, or run `msconfig`.
+After the list is shown, type a number to disable that entry:
+- **Registry entries** are removed from the Run key
+- **Startup folder shortcuts** are moved to a `_CleanOS_Disabled` subfolder
+- **Scheduled tasks** are disabled (not deleted)
+- **KEEP items cannot be disabled** — CleanOS refuses to touch antivirus, drivers, or system components
 
-### 7. Schedule Weekly Clean
+### 8. Schedule Weekly Clean
 
-Creates a Windows Task Scheduler entry that automatically runs Quick Clean every **Sunday at 9:00 AM**:
+Creates a Windows Task Scheduler entry:
 
-- Runs silently in the background (no window popup)
-- Works even on battery power
-- Results logged to `CleanOS_log.txt`
-- Re-running this option lets you remove and recreate the schedule
+| Setting | Value |
+|---|---|
+| Task name | `CleanOS Weekly Clean` |
+| Schedule | Every Sunday at 9:00 AM |
+| Action | Quick Clean (silent mode) |
+| Window | Hidden (no popup) |
+| Battery | Runs even on battery |
+| Log | Results written to `CleanOS_log.txt` |
 
-### 8. Exit
+Re-running this option lets you remove and recreate the schedule.
+
+### 9. Exit
 
 Exits CleanOS. All actions are logged to `CleanOS_log.txt`.
 
 ## Auto-Update
 
-Every time CleanOS launches, it checks GitHub for a newer version. If one is found, you'll see:
+On every launch, CleanOS fetches the latest `CleanOS.ps1` from GitHub and compares the version number. If a newer version exists:
 
 ```
-  A new version is available!
-    Current: v1.1.0
-    Latest:  v1.2.0
+  ┌─────────────────────────────────────────┐
+  │         Update available!                │
+  │  Current: v1.1.0                         │
+  │  Latest:  v1.2.0                         │
+  └─────────────────────────────────────────┘
 
-  Update now? (Y/n)
+  Download now? (Y/N)
 ```
 
-- Answering **Y** downloads the new version, backs up the current script, and restarts
-- Answering **N** skips the update and continues normally
-- If you're offline, the check is silently skipped
+- **Y** — backs up current script to `.bak`, downloads the new version, restarts
+- **N** — skips the update, continues normally
+- **Offline** — check is silently skipped
 
 ## Safety Notes
 
@@ -173,8 +201,9 @@ Every time CleanOS launches, it checks GitHub for a newer version. If one is fou
 - **Developer caches regenerate on next use.** Running `npm install`, `pip install`, etc. will re-download needed packages.
 - **Deep Scan is read-only.** It reports folder sizes but doesn't delete anything.
 - **Everything is logged.** Check `CleanOS_log.txt` for a full record of what was done.
-- **Startup verdicts are conservative.** When in doubt, items are marked UNKNOWN rather than SAFE.
-- **Scheduled task is removable.** Re-run option 7 to remove and optionally recreate the schedule.
+- **Startup Manager protects critical items.** Antivirus, drivers, and system components are marked KEEP and cannot be disabled. Unknown items require explicit confirmation.
+- **Startup disables are non-destructive.** Registry entries are removed (not backed up — they're recreated next time you run the app). Startup folder shortcuts are moved to `_CleanOS_Disabled`, not deleted.
+- **Scheduled task is removable.** Re-run option 8 to remove and optionally recreate the schedule.
 - **Auto-update is optional.** You can decline updates. A backup (`.bak`) is kept before overwriting.
 - **Minimal network use.** CleanOS only contacts GitHub for update checks and Docker's local daemon for prune.
 
