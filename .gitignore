@@ -2,6 +2,9 @@
 CleanOS_log.txt
 *.log
 
+# Self-update backups
+*.ps1.bak
+
 # OS files
 Thumbs.db
 Desktop.ini

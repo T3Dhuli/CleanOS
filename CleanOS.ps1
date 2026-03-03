@@ -4,11 +4,17 @@
 .DESCRIPTION
     A safe, interactive system cleaner for Windows. Removes temp files,
     browser caches, developer caches, and provides disk usage reports.
+.PARAMETER Silent
+    Run Quick Clean silently (no menu). Used by the scheduled task.
 .NOTES
-    Version: 1.0.0
+    Version: 1.1.0
     License: MIT
     Repository: https://github.com/YourUsername/CleanOS
 #>
+
+param(
+    [switch]$Silent
+)
 
 #Requires -Version 5.1
 Set-StrictMode -Version Latest
@@ -16,7 +22,9 @@ $ErrorActionPreference = 'SilentlyContinue'
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 
-$Script:Version   = "1.0.0"
+$Script:Version   = "1.1.0"
+$Script:RepoOwner = "YourUsername"
+$Script:RepoName  = "CleanOS"
 $Script:LogFile   = Join-Path $PSScriptRoot "CleanOS_log.txt"
 $Script:Separator = "─" * 60
 
@@ -87,6 +95,90 @@ function Show-Banner {
     Write-Host "  Windows System Cleaner v$Script:Version" -ForegroundColor White
     Write-Host "  $Script:Separator" -ForegroundColor DarkGray
     Write-Host ""
+}
+
+# ── Self-Update ────────────────────────────────────────────────────────────────
+
+function Invoke-UpdateCheck {
+    Write-Status "Checking for updates..." "Info"
+
+    $apiUrl = "https://api.github.com/repos/$Script:RepoOwner/$Script:RepoName/releases/latest"
+    try {
+        $release = Invoke-RestMethod -Uri $apiUrl -UseBasicParsing -TimeoutSec 10
+    } catch {
+        Write-Status "Could not reach GitHub (offline or rate-limited). Skipping update check." "Warning"
+        return
+    }
+
+    # Parse remote version from tag (strip leading "v" if present)
+    $remoteTag = $release.tag_name -replace '^v', ''
+    try {
+        $remoteVer = [Version]$remoteTag
+        $localVer  = [Version]$Script:Version
+    } catch {
+        Write-Status "Could not parse version info. Skipping." "Warning"
+        return
+    }
+
+    if ($remoteVer -le $localVer) {
+        Write-Status "You are running the latest version (v$Script:Version)." "Success"
+        return
+    }
+
+    Write-Host ""
+    Write-Host "  A new version is available!" -ForegroundColor Yellow
+    Write-Host "    Current: v$Script:Version" -ForegroundColor Gray
+    Write-Host "    Latest:  v$remoteTag" -ForegroundColor Green
+    Write-Host ""
+
+    # Show release notes if available
+    if ($release.body) {
+        $notes = ($release.body -split "`n" | Select-Object -First 5) -join "`n"
+        Write-Host "  Release notes:" -ForegroundColor White
+        Write-Host "  $notes" -ForegroundColor Gray
+        Write-Host ""
+    }
+
+    $answer = Read-Host "  Update now? (Y/n)"
+    if ($answer -match '^[Nn]') {
+        Write-Status "Update skipped." "Info"
+        return
+    }
+
+    # Download the new version
+    $rawUrl = "https://raw.githubusercontent.com/$Script:RepoOwner/$Script:RepoName/main/CleanOS.ps1"
+    $scriptPath = $PSCommandPath
+    if (-not $scriptPath) { $scriptPath = $MyInvocation.ScriptName }
+    $backupPath = "$scriptPath.bak"
+
+    try {
+        Write-Status "Downloading v$remoteTag..." "Info"
+
+        # Backup current script
+        Copy-Item -Path $scriptPath -Destination $backupPath -Force
+        Write-Status "Backup saved to $backupPath" "Info"
+
+        # Download new version
+        Invoke-WebRequest -Uri $rawUrl -OutFile $scriptPath -UseBasicParsing -TimeoutSec 30
+        Write-Status "Updated to v$remoteTag!" "Success"
+        Write-Status "Restarting CleanOS..." "Info"
+        Write-Log "Self-updated from v$Script:Version to v$remoteTag"
+
+        # Restart with the new script
+        Start-Process powershell.exe -ArgumentList @(
+            "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-File", "`"$scriptPath`""
+        ) -Verb RunAs
+        exit
+    } catch {
+        Write-Status "Update failed: $_" "Error"
+        # Restore backup
+        if (Test-Path $backupPath) {
+            Copy-Item -Path $backupPath -Destination $scriptPath -Force
+            Write-Status "Restored previous version from backup." "Warning"
+        }
+    }
 }
 
 # ── Admin Check ────────────────────────────────────────────────────────────────
@@ -531,32 +623,392 @@ function Invoke-FullReport {
     Write-Log "=== Full Report Finished ==="
 }
 
+# ── App Graveyard Scan ─────────────────────────────────────────────────────────
+
+function Invoke-AppGraveyardScan {
+    Write-Host ""
+    Write-Host "  APP GRAVEYARD - Installed Programs by Size" -ForegroundColor Green
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Log "=== App Graveyard Scan Started ==="
+
+    Write-Status "Scanning installed programs (this may take a moment)..." "Info"
+    Write-Host ""
+
+    # Query both 64-bit and 32-bit uninstall registry keys
+    $regPaths = @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )
+
+    $apps = @()
+    foreach ($regPath in $regPaths) {
+        Get-ItemProperty $regPath -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -and $_.EstimatedSize } |
+            ForEach-Object {
+                $apps += [PSCustomObject]@{
+                    Name    = $_.DisplayName
+                    Size    = [long]($_.EstimatedSize) * 1KB  # Registry stores KB
+                    Version = $_.DisplayVersion
+                    Publisher = $_.Publisher
+                }
+            }
+    }
+
+    # Also query Store / modern apps via Get-AppxPackage
+    try {
+        Get-AppxPackage -ErrorAction SilentlyContinue |
+            Where-Object { $_.InstallLocation -and (Test-Path $_.InstallLocation) } |
+            ForEach-Object {
+                $size = Get-FolderSize $_.InstallLocation
+                if ($size -gt 1MB) {
+                    $apps += [PSCustomObject]@{
+                        Name    = $_.Name.Split('.')[-1]
+                        Size    = $size
+                        Version = $_.Version
+                        Publisher = $_.Publisher
+                    }
+                }
+            }
+    } catch {}
+
+    # Deduplicate by name, keep the entry with the larger size
+    $apps = $apps | Group-Object Name | ForEach-Object {
+        $_.Group | Sort-Object Size -Descending | Select-Object -First 1
+    }
+
+    $sorted = $apps | Sort-Object Size -Descending
+
+    if ($sorted.Count -eq 0) {
+        Write-Status "No installed programs found with size data." "Warning"
+        Write-Log "=== App Graveyard Scan Finished (no results) ==="
+        return
+    }
+
+    # Display header
+    Write-Host ("  {0,-4} {1,12}  {2}" -f "Rank", "Size", "Application") -ForegroundColor White
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+
+    $rank = 1
+    $totalSize = 0
+    foreach ($app in $sorted) {
+        $totalSize += $app.Size
+        $sizeStr = (Format-Size $app.Size).PadLeft(12)
+        $color = if ($app.Size -ge 1GB) { "Red" }
+                 elseif ($app.Size -ge 100MB) { "Yellow" }
+                 else { "White" }
+
+        $line = "  {0,-4} {1}  {2}" -f "$rank.", $sizeStr, $app.Name
+        if ($app.Version) { $line += " ($($app.Version))" }
+        Write-Host $line -ForegroundColor $color
+        Write-Log ("  #$rank  $(Format-Size $app.Size)  $($app.Name)")
+
+        $rank++
+        if ($rank -gt 40) {
+            Write-Host "  ... and $($sorted.Count - 40) more programs" -ForegroundColor DarkGray
+            break
+        }
+    }
+
+    Write-Host ""
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Host "  Total installed: $($sorted.Count) programs using ~$(Format-Size $totalSize)" -ForegroundColor Cyan
+    Write-Host ""
+    Write-Status "Color key: Red = 1GB+, Yellow = 100MB+, White = under 100MB" "Info"
+    Write-Status "To uninstall: Settings > Apps > Installed apps, or use 'winget uninstall <name>'" "Info"
+    Write-Log "=== App Graveyard Scan Finished ==="
+}
+
+# ── Startup Programs ──────────────────────────────────────────────────────────
+
+function Invoke-StartupScan {
+    Write-Host ""
+    Write-Host "  STARTUP PROGRAMS" -ForegroundColor Green
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Log "=== Startup Programs Scan Started ==="
+
+    Write-Status "Scanning startup entries..." "Info"
+    Write-Host ""
+
+    # Known programs that are generally safe to disable
+    $safeToDisable = @(
+        "Steam", "Discord", "Spotify", "Skype", "Teams",
+        "OneDrive", "Adobe", "iTunes", "Dropbox", "Slack",
+        "Zoom", "Epic Games", "Google Chrome", "Microsoft Edge",
+        "Opera", "Brave", "Firefox", "Cortana", "GameBar",
+        "YourPhone", "Phone Link", "Xbox", "Nahimic", "Razer",
+        "Logitech", "Corsair", "SteelSeries", "HyperX",
+        "Java Update", "QuickTime", "CCleaner", "WinZip",
+        "7-Zip", "VLC", "Telegram", "Signal", "WhatsApp"
+    )
+
+    # Known programs that should NOT be disabled
+    $essential = @(
+        "SecurityHealth", "Windows Security", "Windows Defender",
+        "RealTek", "Realtek", "Audio", "Synaptics", "Touchpad",
+        "Intel", "AMD", "NVIDIA", "Display", "Graphics",
+        "Bluetooth", "WiFi", "Wireless", "Network",
+        "ctfmon", "SecurityHealth", "Windows Audio"
+    )
+
+    $startupItems = @()
+
+    # 1. Registry: HKLM Run keys
+    $regKeys = @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"
+    )
+    foreach ($key in $regKeys) {
+        if (-not (Test-Path $key)) { continue }
+        $props = Get-ItemProperty $key -ErrorAction SilentlyContinue
+        $props.PSObject.Properties | Where-Object {
+            $_.Name -notin @("PSPath","PSParentPath","PSChildName","PSDrive","PSProvider")
+        } | ForEach-Object {
+            $startupItems += [PSCustomObject]@{
+                Name     = $_.Name
+                Command  = ($_.Value -replace '"', '').Substring(0, [Math]::Min(80, ($_.Value -replace '"', '').Length))
+                Source   = "Registry"
+                Location = $key -replace 'HKLM:\\', 'HKLM\' -replace 'HKCU:\\', 'HKCU\'
+            }
+        }
+    }
+
+    # 2. Startup folders
+    $startupFolders = @(
+        [Environment]::GetFolderPath("Startup"),
+        "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup"
+    )
+    foreach ($folder in $startupFolders) {
+        if (-not (Test-Path $folder)) { continue }
+        Get-ChildItem -Path $folder -File -ErrorAction SilentlyContinue | ForEach-Object {
+            $startupItems += [PSCustomObject]@{
+                Name     = $_.BaseName
+                Command  = $_.FullName.Substring(0, [Math]::Min(80, $_.FullName.Length))
+                Source   = "Startup Folder"
+                Location = $folder
+            }
+        }
+    }
+
+    # 3. Task Scheduler (startup-triggered tasks)
+    try {
+        Get-ScheduledTask -ErrorAction SilentlyContinue |
+            Where-Object { $_.State -eq 'Ready' -and $_.Triggers } |
+            ForEach-Object {
+                $hasLogonTrigger = $_.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' }
+                if ($hasLogonTrigger) {
+                    $startupItems += [PSCustomObject]@{
+                        Name     = $_.TaskName
+                        Command  = ($_.Actions | Select-Object -First 1).Execute
+                        Source   = "Task Scheduler"
+                        Location = $_.TaskPath
+                    }
+                }
+            }
+    } catch {}
+
+    if ($startupItems.Count -eq 0) {
+        Write-Status "No startup programs found." "Info"
+        Write-Log "=== Startup Programs Scan Finished (no results) ==="
+        return
+    }
+
+    # Classify each item
+    Write-Host ("  {0,-30} {1,-16} {2,-10} {3}" -f "Program", "Source", "Verdict", "Command") -ForegroundColor White
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+
+    $safeCount = 0
+    $essentialCount = 0
+    $unknownCount = 0
+
+    foreach ($item in $startupItems | Sort-Object Name) {
+        $isSafe = $false
+        $isEssential = $false
+
+        foreach ($pattern in $safeToDisable) {
+            if ($item.Name -match [Regex]::Escape($pattern)) { $isSafe = $true; break }
+        }
+        if (-not $isSafe) {
+            foreach ($pattern in $essential) {
+                if ($item.Name -match [Regex]::Escape($pattern) -or $item.Command -match [Regex]::Escape($pattern)) {
+                    $isEssential = $true; break
+                }
+            }
+        }
+
+        if ($isSafe) {
+            $verdict = "SAFE"
+            $color = "Yellow"
+            $safeCount++
+        } elseif ($isEssential) {
+            $verdict = "KEEP"
+            $color = "Green"
+            $essentialCount++
+        } else {
+            $verdict = "UNKNOWN"
+            $color = "Gray"
+            $unknownCount++
+        }
+
+        $nameStr = $item.Name.PadRight(30).Substring(0, 30)
+        $srcStr  = $item.Source.PadRight(16).Substring(0, 16)
+        $cmdStr  = if ($item.Command) { $item.Command } else { "--" }
+        if ($cmdStr.Length -gt 40) { $cmdStr = $cmdStr.Substring(0, 37) + "..." }
+
+        Write-Host ("  {0} {1} " -f $nameStr, $srcStr) -NoNewline -ForegroundColor White
+        Write-Host ("{0,-10} " -f $verdict) -NoNewline -ForegroundColor $color
+        Write-Host $cmdStr -ForegroundColor DarkGray
+
+        Write-Log "Startup: $($item.Name) | $($item.Source) | $verdict"
+    }
+
+    Write-Host ""
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Host "  Total: $($startupItems.Count) startup items" -ForegroundColor Cyan
+    Write-Host "    SAFE to disable: $safeCount" -ForegroundColor Yellow
+    Write-Host "    KEEP (essential): $essentialCount" -ForegroundColor Green
+    Write-Host "    UNKNOWN (research before disabling): $unknownCount" -ForegroundColor Gray
+    Write-Host ""
+    Write-Status "To disable: Task Manager > Startup tab, or run 'msconfig'" "Info"
+    Write-Status "KEEP items are drivers/security — disabling them may cause issues." "Warning"
+    Write-Log "=== Startup Programs Scan Finished ==="
+}
+
+# ── Schedule Weekly Clean ─────────────────────────────────────────────────────
+
+function Invoke-ScheduleWeeklyClean {
+    Write-Host ""
+    Write-Host "  SCHEDULE WEEKLY CLEAN" -ForegroundColor Green
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Log "=== Schedule Weekly Clean ==="
+
+    $taskName = "CleanOS Weekly Clean"
+    $scriptPath = $PSCommandPath
+    if (-not $scriptPath) { $scriptPath = $MyInvocation.ScriptName }
+
+    # Check if task already exists
+    $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+
+    if ($existingTask) {
+        Write-Status "Scheduled task '$taskName' already exists." "Info"
+        Write-Host ""
+        Write-Host "    Status:  $($existingTask.State)" -ForegroundColor Gray
+        Write-Host "    Next run: " -NoNewline -ForegroundColor Gray
+        try {
+            $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($taskInfo.NextRunTime) {
+                Write-Host "$($taskInfo.NextRunTime)" -ForegroundColor Cyan
+            } else {
+                Write-Host "Not scheduled" -ForegroundColor Yellow
+            }
+            if ($taskInfo.LastRunTime -and $taskInfo.LastRunTime.Year -gt 1999) {
+                Write-Host "    Last run: $($taskInfo.LastRunTime)" -ForegroundColor Gray
+            }
+        } catch {
+            Write-Host "Unknown" -ForegroundColor Gray
+        }
+        Write-Host ""
+
+        $answer = Read-Host "  Remove and recreate it? (Y/n)"
+        if ($answer -match '^[Nn]') {
+            Write-Status "Keeping existing schedule." "Info"
+            return
+        }
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+        Write-Status "Removed existing task." "Info"
+    }
+
+    # Build the scheduled task
+    Write-Status "Creating scheduled task..." "Info"
+
+    $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument @"
+-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$scriptPath" -Silent
+"@
+
+    # Every Sunday at 9:00 AM
+    $trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At 9:00AM
+
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" `
+        -RunLevel Highest -LogonType S4U
+
+    $settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable `
+        -RunOnlyIfNetworkAvailable:$false `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
+
+    try {
+        Register-ScheduledTask `
+            -TaskName $taskName `
+            -Action $action `
+            -Trigger $trigger `
+            -Principal $principal `
+            -Settings $settings `
+            -Description "CleanOS automatic Quick Clean - runs every Sunday at 9 AM." `
+            -ErrorAction Stop | Out-Null
+
+        Write-Host ""
+        Write-Status "Scheduled task created successfully!" "Success"
+        Write-Host ""
+        Write-Host "    Task:     $taskName" -ForegroundColor Gray
+        Write-Host "    Schedule: Every Sunday at 9:00 AM" -ForegroundColor Gray
+        Write-Host "    Action:   Quick Clean (silent mode)" -ForegroundColor Gray
+        Write-Host "    Script:   $scriptPath" -ForegroundColor Gray
+        Write-Host ""
+        Write-Status "The task runs silently in the background. Check CleanOS_log.txt for results." "Info"
+
+        Write-Log "Scheduled task '$taskName' created: Sunday 9AM, silent Quick Clean."
+    } catch {
+        Write-Status "Failed to create scheduled task: $_" "Error"
+        Write-Log "Failed to create scheduled task: $_"
+    }
+
+    Write-Log "=== Schedule Weekly Clean Finished ==="
+}
+
 # ── Main Menu ──────────────────────────────────────────────────────────────────
 
 function Show-Menu {
     Write-Host "  Choose an option:" -ForegroundColor White
     Write-Host ""
-    Write-Host "    1.  Quick Clean       " -NoNewline -ForegroundColor Green
+    Write-Host "    1.  Quick Clean         " -NoNewline -ForegroundColor Green
     Write-Host "Temp files, browser cache, recycle bin" -ForegroundColor Gray
-    Write-Host "    2.  Developer Clean   " -NoNewline -ForegroundColor Green
+    Write-Host "    2.  Developer Clean     " -NoNewline -ForegroundColor Green
     Write-Host "npm, pip, NuGet, Gradle, Docker prune" -ForegroundColor Gray
-    Write-Host "    3.  Deep Scan         " -NoNewline -ForegroundColor Yellow
+    Write-Host "    3.  Deep Scan           " -NoNewline -ForegroundColor Yellow
     Write-Host "Show top 20 folders eating disk space" -ForegroundColor Gray
-    Write-Host "    4.  Full Report       " -NoNewline -ForegroundColor Cyan
+    Write-Host "    4.  Full Report         " -NoNewline -ForegroundColor Cyan
     Write-Host "Disk usage overview and reclaimable space" -ForegroundColor Gray
-    Write-Host "    5.  Exit" -ForegroundColor DarkGray
+    Write-Host "    5.  App Graveyard       " -NoNewline -ForegroundColor Magenta
+    Write-Host "Installed apps sorted by size" -ForegroundColor Gray
+    Write-Host "    6.  Startup Programs    " -NoNewline -ForegroundColor Magenta
+    Write-Host "What runs at boot and what's safe to disable" -ForegroundColor Gray
+    Write-Host "    7.  Schedule Weekly     " -NoNewline -ForegroundColor DarkCyan
+    Write-Host "Auto Quick Clean every Sunday at 9 AM" -ForegroundColor Gray
+    Write-Host "    8.  Exit" -ForegroundColor DarkGray
     Write-Host ""
 }
 
 function Start-CleanOS {
+    # Silent mode: run Quick Clean with no UI (for scheduled task)
+    if ($Silent) {
+        Write-Log "=== CleanOS v$Script:Version started (silent mode) ==="
+        Invoke-QuickClean
+        Write-Log "=== CleanOS silent run finished ==="
+        return
+    }
+
     Show-Banner
     Assert-Administrator
     Write-Log "=== CleanOS v$Script:Version started ==="
+    Invoke-UpdateCheck
     Write-Host ""
 
     while ($true) {
         Show-Menu
-        $choice = Read-Host "  Enter choice (1-5)"
+        $choice = Read-Host "  Enter choice (1-8)"
         Write-Host ""
 
         switch ($choice) {
@@ -564,14 +1016,17 @@ function Start-CleanOS {
             "2" { Invoke-DevClean }
             "3" { Invoke-DeepScan }
             "4" { Invoke-FullReport }
-            "5" {
+            "5" { Invoke-AppGraveyardScan }
+            "6" { Invoke-StartupScan }
+            "7" { Invoke-ScheduleWeeklyClean }
+            "8" {
                 Write-Status "Thanks for using CleanOS. Stay clean!" "Success"
                 Write-Log "=== CleanOS exited ==="
                 Write-Host ""
                 return
             }
             default {
-                Write-Status "Invalid choice. Enter a number 1-5." "Warning"
+                Write-Status "Invalid choice. Enter a number 1-8." "Warning"
             }
         }
 

@@ -18,6 +18,7 @@ CleanOS is a single PowerShell script that helps you reclaim disk space by clean
 - No installation required
 - No third-party dependencies
 - No registry modifications
+- Self-updating — checks GitHub for new versions on launch
 - Everything logged to `CleanOS_log.txt`
 
 ## Quick Start
@@ -107,9 +108,62 @@ A comprehensive overview of your system:
 
 Nothing is deleted. This is a read-only report.
 
-### 5. Exit
+### 5. App Graveyard
+
+Lists every installed program on your system, sorted by disk usage (largest first):
+
+- Scans both traditional desktop apps and Microsoft Store apps
+- Color-coded: **Red** = 1 GB+, **Yellow** = 100 MB+, **White** = under 100 MB
+- Shows app name, version, and estimated size
+- Nothing is uninstalled — this is a read-only scan
+
+Use this to identify bloatware or forgotten apps you can uninstall through Settings or `winget uninstall`.
+
+### 6. Startup Programs
+
+Shows everything that runs when Windows starts, and tells you what's safe to disable:
+
+| Verdict | Meaning |
+|---|---|
+| **SAFE** (yellow) | Non-essential apps — disabling won't cause issues |
+| **KEEP** (green) | Drivers, security, audio — leave these enabled |
+| **UNKNOWN** (gray) | Research before disabling |
+
+Sources scanned:
+- Registry `Run` keys (HKLM and HKCU)
+- Startup folders
+- Task Scheduler logon triggers
+
+To disable items: open **Task Manager > Startup tab**, or run `msconfig`.
+
+### 7. Schedule Weekly Clean
+
+Creates a Windows Task Scheduler entry that automatically runs Quick Clean every **Sunday at 9:00 AM**:
+
+- Runs silently in the background (no window popup)
+- Works even on battery power
+- Results logged to `CleanOS_log.txt`
+- Re-running this option lets you remove and recreate the schedule
+
+### 8. Exit
 
 Exits CleanOS. All actions are logged to `CleanOS_log.txt`.
+
+## Auto-Update
+
+Every time CleanOS launches, it checks GitHub for a newer version. If one is found, you'll see:
+
+```
+  A new version is available!
+    Current: v1.1.0
+    Latest:  v1.2.0
+
+  Update now? (Y/n)
+```
+
+- Answering **Y** downloads the new version, backs up the current script, and restarts
+- Answering **N** skips the update and continues normally
+- If you're offline, the check is silently skipped
 
 ## Safety Notes
 
@@ -119,7 +173,10 @@ Exits CleanOS. All actions are logged to `CleanOS_log.txt`.
 - **Developer caches regenerate on next use.** Running `npm install`, `pip install`, etc. will re-download needed packages.
 - **Deep Scan is read-only.** It reports folder sizes but doesn't delete anything.
 - **Everything is logged.** Check `CleanOS_log.txt` for a full record of what was done.
-- **No network requests.** CleanOS runs entirely offline (except Docker prune, which talks to the local daemon).
+- **Startup verdicts are conservative.** When in doubt, items are marked UNKNOWN rather than SAFE.
+- **Scheduled task is removable.** Re-run option 7 to remove and optionally recreate the schedule.
+- **Auto-update is optional.** You can decline updates. A backup (`.bak`) is kept before overwriting.
+- **Minimal network use.** CleanOS only contacts GitHub for update checks and Docker's local daemon for prune.
 
 ## Logging
 
