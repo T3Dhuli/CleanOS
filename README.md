@@ -1,6 +1,6 @@
 # CleanOS
 
-A safe, interactive Windows system cleaner with smart learning. One script, no install, no bloat.
+A safe, interactive Windows system cleaner with smart learning, community features, and Telegram alerts. One script, no install, no bloat.
 
 ```
    ██████╗██╗     ███████╗ █████╗ ███╗   ██╗ ██████╗ ███████╗
@@ -78,6 +78,10 @@ CleanOS needs Administrator privileges. It will automatically prompt for elevati
  10.  Duplicate Finder     Find & remove duplicate files
  11.  Forgotten Files      Large files untouched for 180+ days
  12.  Health Score         Rate your system 0-100 with grade
+── Community (v3.0) ────────────────────────────────
+ 13.  Junk Detector        Scan for known bloatware and junk apps
+ 14.  Cleanup Profiles     Save, load, and run named cleanup presets
+ 15.  Telegram Setup       Configure Telegram alerts for reports
 ────────────────────────────────────────────────────
   0.  Exit
 ```
@@ -190,6 +194,53 @@ Calculates a **0-100 score** with a letter grade based on four factors:
 
 Shows a progress bar for each factor and lists what's dragging your score down.
 
+### 13. Junk Detector (v3.0)
+
+Scans your installed programs against a **built-in database of 37+ known junk apps** — bloatware, adware, browser hijackers, and unnecessary bundleware:
+
+- Each match shows the app name, reason it's flagged, and estimated size
+- Interactive: type a number to open **Windows Settings > Apps** for safe uninstall
+- Database includes common offenders like McAfee WebAdvisor, Candy Crush, various toolbars, and OEM bloatware
+- Read-only scan — nothing is uninstalled automatically
+
+### 14. Cleanup Profiles (v3.0)
+
+Save and load **named cleanup presets** that bundle multiple actions into one click:
+
+| Profile | What It Runs |
+|---|---|
+| **Gaming PC** (built-in) | Quick Clean, Developer Clean, Duplicate Finder |
+| **Developer Machine** (built-in) | Developer Clean, Deep Scan, Forgotten Files |
+| **Office PC** (built-in) | Quick Clean, Duplicate Finder, Health Score |
+| **Custom** | Any combination of tasks you choose |
+
+- Create custom profiles by selecting which tasks to include
+- Profiles persist in `CleanOS_data.json` across sessions
+- Delete custom profiles when no longer needed
+- Built-in presets cannot be deleted
+
+### 15. Telegram Setup (v3.0)
+
+Configure **Telegram Bot alerts** to receive cleanup summaries on your phone:
+
+1. Create a bot via [@BotFather](https://t.me/BotFather) and get your bot token
+2. Get your chat ID from [@userinfobot](https://t.me/userinfobot)
+3. Enter both in CleanOS — credentials are **XOR-encrypted** and stored locally
+4. After Quick Clean, Full Report, or Health Score, you'll be offered to send a summary to Telegram
+
+- Test your connection before saving
+- Reconfigure or remove credentials at any time
+- Credentials are machine-specific (tied to your computer name)
+
+### HTML Export (v3.0)
+
+After running **Full Report** (option 4) or **Health Score** (option 12), you'll be offered to **export the results as a styled HTML report**:
+
+- Dark-themed, responsive HTML with inline CSS
+- Opens automatically in your default browser
+- Saved to your Desktop as `CleanOS_Report_<timestamp>.html`
+- No external dependencies — fully self-contained
+
 ## Auto-Update
 
 On every launch, CleanOS fetches the latest version from GitHub. If newer:
@@ -218,8 +269,12 @@ On every launch, CleanOS fetches the latest version from GitHub. If newer:
 - **Duplicate Finder only scans user folders** (Documents, Downloads, Desktop, Pictures). Never system folders.
 - **Forgotten Files requires individual confirmation** for each deletion. No bulk delete.
 - **Learning data is local.** `CleanOS_data.json` stays on your machine and is never uploaded.
+- **Junk Detector never uninstalls automatically.** Opens Windows Settings for you to decide.
+- **Telegram credentials are encrypted.** XOR-encrypted with a machine-specific key and stored locally.
+- **Cleanup Profiles only run tasks you've already approved individually.** No hidden actions.
+- **HTML reports are local.** Saved to your Desktop, never uploaded.
 - **Auto-update is optional.** You can decline. A `.bak` backup is kept.
-- **Minimal network use.** Only contacts GitHub for update checks.
+- **Minimal network use.** Only contacts GitHub for update checks and Telegram (if configured).
 
 ## Files
 

@@ -7,7 +7,7 @@
 .PARAMETER Silent
     Run Quick Clean silently (no menu). Used by the scheduled task.
 .NOTES
-    Version: 2.0.0
+    Version: 3.0.0
     License: MIT
     Repository: https://github.com/YourUsername/CleanOS
 #>
@@ -22,7 +22,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 
-$Script:Version   = "2.0.0"
+$Script:Version   = "3.0.0"
 $Script:RepoOwner = "YourUsername"
 $Script:RepoName  = "CleanOS"
 $Script:LogFile   = Join-Path $PSScriptRoot "CleanOS_log.txt"
@@ -89,16 +89,24 @@ function Get-CleanOSData {
     if (Test-Path $Script:DataFile) {
         try {
             $json = Get-Content $Script:DataFile -Raw -ErrorAction Stop
-            return ($json | ConvertFrom-Json)
+            $data = $json | ConvertFrom-Json
+            # Ensure v3.0 fields exist on older data files
+            if (-not $data.PSObject.Properties['profiles'])       { $data | Add-Member -NotePropertyName profiles -NotePropertyValue @() }
+            if (-not $data.PSObject.Properties['telegramToken'])  { $data | Add-Member -NotePropertyName telegramToken -NotePropertyValue "" }
+            if (-not $data.PSObject.Properties['telegramChatId']) { $data | Add-Member -NotePropertyName telegramChatId -NotePropertyValue "" }
+            return $data
         } catch {
             Write-Log "Warning: Could not read data file, starting fresh."
         }
     }
     # Return default structure
     return [PSCustomObject]@{
-        scanHistory   = @()   # Array of { date, dormantApps[] }
-        totalRuns     = 0
-        lastCleanDate = $null
+        scanHistory    = @()
+        totalRuns      = 0
+        lastCleanDate  = $null
+        profiles       = @()     # v3.0: named cleanup profiles
+        telegramToken  = ""      # v3.0: XOR-encrypted bot token
+        telegramChatId = ""      # v3.0: XOR-encrypted chat ID
     }
 }
 
@@ -108,6 +116,120 @@ function Save-CleanOSData {
         $Data | ConvertTo-Json -Depth 10 | Out-File -FilePath $Script:DataFile -Encoding utf8 -Force
     } catch {
         Write-Log "Warning: Could not save data file: $_"
+    }
+}
+
+# ── Crypto / Telegram / HTML Helpers ──────────────────────────────────────────
+
+$Script:XorKey = "CleanOS-$env:COMPUTERNAME"   # Machine-specific XOR key
+
+function Protect-String {
+    param([string]$Plain)
+    $keyBytes = [Text.Encoding]::UTF8.GetBytes($Script:XorKey)
+    $plainBytes = [Text.Encoding]::UTF8.GetBytes($Plain)
+    $out = [byte[]]::new($plainBytes.Length)
+    for ($i = 0; $i -lt $plainBytes.Length; $i++) {
+        $out[$i] = $plainBytes[$i] -bxor $keyBytes[$i % $keyBytes.Length]
+    }
+    return [Convert]::ToBase64String($out)
+}
+
+function Unprotect-String {
+    param([string]$Cipher)
+    if (-not $Cipher) { return "" }
+    try {
+        $keyBytes = [Text.Encoding]::UTF8.GetBytes($Script:XorKey)
+        $cipherBytes = [Convert]::FromBase64String($Cipher)
+        $out = [byte[]]::new($cipherBytes.Length)
+        for ($i = 0; $i -lt $cipherBytes.Length; $i++) {
+            $out[$i] = $cipherBytes[$i] -bxor $keyBytes[$i % $keyBytes.Length]
+        }
+        return [Text.Encoding]::UTF8.GetString($out)
+    } catch { return "" }
+}
+
+function Send-TelegramMessage {
+    param([string]$Message)
+    $data = Get-CleanOSData
+    $token  = Unprotect-String $data.telegramToken
+    $chatId = Unprotect-String $data.telegramChatId
+    if (-not $token -or -not $chatId) { return $false }
+
+    $apiUrl = "https://api.telegram.org/bot$token/sendMessage"
+    try {
+        $body = @{ chat_id = $chatId; text = $Message; parse_mode = "HTML" }
+        Invoke-RestMethod -Uri $apiUrl -Method Post -Body $body -TimeoutSec 10 | Out-Null
+        return $true
+    } catch {
+        Write-Log "Telegram send failed: $_"
+        return $false
+    }
+}
+
+function Invoke-TelegramOffer {
+    param([string]$Summary)
+    $data = Get-CleanOSData
+    if (-not $data.telegramToken) { return }   # Not configured
+
+    Write-Host ""
+    $answer = Read-Host "  Send summary to Telegram? (Y/N)"
+    if ($answer -notmatch '^[Yy]') { return }
+
+    $msg = "<b>CleanOS Report</b>`n"
+    $msg += "Host: <code>$env:COMPUTERNAME</code>`n"
+    $msg += "Date: $(Get-Date -Format 'yyyy-MM-dd HH:mm')`n`n"
+    $msg += $Summary
+
+    if (Send-TelegramMessage $msg) {
+        Write-Status "Sent to Telegram." "Success"
+    } else {
+        Write-Status "Telegram send failed. Check your token/chat ID in option 15." "Error"
+    }
+}
+
+function Export-HtmlReport {
+    param([string]$Title, [string]$BodyHtml)
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $fileName  = "CleanOS_Report_$(Get-Date -Format 'yyyyMMdd_HHmmss').html"
+    $filePath  = Join-Path $PSScriptRoot $fileName
+
+    $html = @"
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>CleanOS — $Title</title>
+<style>
+  body { font-family: 'Segoe UI', Tahoma, sans-serif; background: #0d1117; color: #c9d1d9; max-width: 800px; margin: 40px auto; padding: 0 20px; }
+  h1 { color: #58a6ff; border-bottom: 1px solid #30363d; padding-bottom: 12px; }
+  h2 { color: #79c0ff; margin-top: 30px; }
+  table { width: 100%; border-collapse: collapse; margin: 16px 0; }
+  th { text-align: left; padding: 8px 12px; background: #161b22; color: #58a6ff; border-bottom: 2px solid #30363d; }
+  td { padding: 8px 12px; border-bottom: 1px solid #21262d; }
+  tr:hover td { background: #161b22; }
+  .good { color: #3fb950; } .warn { color: #d29922; } .bad { color: #f85149; }
+  .bar-bg { background: #21262d; border-radius: 4px; height: 18px; width: 200px; display: inline-block; }
+  .bar-fg { border-radius: 4px; height: 18px; display: inline-block; }
+  .footer { margin-top: 40px; padding-top: 12px; border-top: 1px solid #30363d; color: #484f58; font-size: 0.85em; }
+  code { background: #161b22; padding: 2px 6px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<h1>CleanOS — $Title</h1>
+<p>Generated: $timestamp &nbsp; | &nbsp; Computer: <code>$env:COMPUTERNAME</code></p>
+$BodyHtml
+<div class="footer">Generated by CleanOS v$Script:Version</div>
+</body>
+</html>
+"@
+
+    try {
+        [System.IO.File]::WriteAllText($filePath, $html)
+        Write-Status "Report saved: $filePath" "Success"
+        Start-Process $filePath   # Open in default browser
+        Write-Log "HTML report exported: $filePath"
+    } catch {
+        Write-Status "Could not save report: $_" "Error"
     }
 }
 
@@ -392,6 +514,12 @@ function Invoke-QuickClean {
         Write-Status "Minimal space freed (files may be in use)." "Info"
     }
     Write-Log "=== Quick Clean Finished ==="
+
+    # Offer Telegram notification (skip in silent mode)
+    if (-not $Silent) {
+        $freedStr = if ($freed -gt 0) { Format-Size $freed } else { "minimal" }
+        Invoke-TelegramOffer "Quick Clean on $env:COMPUTERNAME — freed $freedStr"
+    }
 }
 
 function Invoke-DevClean {
@@ -579,11 +707,13 @@ function Invoke-FullReport {
     Write-Host "  $Script:Separator" -ForegroundColor DarkGray
 
     $disks = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DriveType=3"
+    $freePctRaw = 0
     foreach ($disk in $disks) {
         $total = $disk.Size
         $free  = $disk.FreeSpace
         $used  = $total - $free
         $pct   = [math]::Round(($used / $total) * 100, 1)
+        if ($disk.DeviceID -eq $env:SystemDrive) { $freePctRaw = [math]::Round(100 - $pct, 1) }
 
         $barLen  = 30
         $filled  = [math]::Round($pct / 100 * $barLen)
@@ -652,6 +782,37 @@ function Invoke-FullReport {
     Write-Host ""
 
     Write-Log "=== Full Report Finished ==="
+
+    # Offer HTML export
+    Write-Host ""
+    $export = Read-Host "  Export as HTML report? (Y/N)"
+    if ($export -match '^[Yy]') {
+        $body = "<h2>Disk Overview</h2><table><tr><th>Drive</th><th>Total</th><th>Used</th><th>Free</th><th>Usage</th></tr>"
+        foreach ($disk in $disks) {
+            $t = $disk.Size; $f = $disk.FreeSpace; $u = $t - $f
+            $p = [math]::Round(($u / $t) * 100, 1)
+            $cls = if ($p -ge 90) { "bad" } elseif ($p -ge 70) { "warn" } else { "good" }
+            $body += "<tr><td>$($disk.DeviceID)</td><td>$(Format-Size $t)</td><td class='$cls'>$(Format-Size $u) ($p%)</td><td>$(Format-Size $f)</td>"
+            $body += "<td><div class='bar-bg'><div class='bar-fg $cls' style='width:$([math]::Round($p * 2))px'></div></div></td></tr>"
+        }
+        $body += "</table>"
+        $body += "<h2>Reclaimable Space</h2><table><tr><th>Category</th><th>Size</th></tr>"
+        foreach ($name in $categories.Keys) {
+            $s = Get-FolderSize $categories[$name]
+            if ($s -gt 0) { $body += "<tr><td>$name</td><td class='warn'>$(Format-Size $s)</td></tr>" }
+            else { $body += "<tr><td>$name</td><td style='color:#484f58'>clean</td></tr>" }
+        }
+        $body += "<tr style='font-weight:bold'><td>TOTAL RECLAIMABLE</td><td class='good'>$(Format-Size $grandTotal)</td></tr></table>"
+        $body += "<h2>System Info</h2><table>"
+        $body += "<tr><td>OS</td><td>$($os.Caption) $($os.OSArchitecture)</td></tr>"
+        $body += "<tr><td>Build</td><td>$($os.BuildNumber)</td></tr>"
+        $body += "<tr><td>Uptime</td><td>$($uptime.Days)d $($uptime.Hours)h $($uptime.Minutes)m</td></tr>"
+        $body += "<tr><td>Computer</td><td>$env:COMPUTERNAME</td></tr></table>"
+        Export-HtmlReport "Full Report" $body
+    }
+
+    # Offer Telegram
+    Invoke-TelegramOffer "Full Report on $env:COMPUTERNAME`nDisk: $freePctRaw% free`nReclaimable: $(Format-Size $grandTotal)"
 }
 
 # ── System Info ────────────────────────────────────────────────────────────────
@@ -1880,6 +2041,405 @@ function Invoke-HealthScore {
     Write-Host ""
     Write-Log "Health Score: $totalScore/100 ($grade) | Disk=$diskScore App=$appScore Temp=$tempScore Startup=$startupScore"
     Write-Log "=== Health Score Finished ==="
+
+    # Offer HTML export
+    Write-Host ""
+    $export = Read-Host "  Export as HTML report? (Y/N)"
+    if ($export -match '^[Yy]') {
+        $body = "<h2>Health Score: $totalScore / 100 &nbsp; ($grade)</h2>"
+        $body += "<table><tr><th>Factor</th><th>Score</th><th>Max</th><th>Bar</th></tr>"
+        foreach ($f in $factors) {
+            $p = [math]::Round(($f.Score / $f.Max) * 100)
+            $cls = if ($p -ge 80) { "good" } elseif ($p -ge 50) { "warn" } else { "bad" }
+            $body += "<tr><td>$($f.Name)</td><td class='$cls'>$($f.Score)</td><td>$($f.Max)</td>"
+            $body += "<td><div class='bar-bg'><div class='bar-fg $cls' style='width:$([math]::Round($p * 2))px'></div></div></td></tr>"
+        }
+        $body += "</table>"
+        if ($penalties.Count -gt 0) {
+            $body += "<h2>Issues</h2><ul>"
+            foreach ($p in $penalties) { $body += "<li class='warn'>$p</li>" }
+            $body += "</ul>"
+        }
+        Export-HtmlReport "Health Score" $body
+    }
+
+    # Offer Telegram
+    Invoke-TelegramOffer "Health Score: $totalScore/100 ($grade)`nDisk=$diskScore App=$appScore Temp=$tempScore Startup=$startupScore"
+}
+
+# ── Known Junk Database ────────────────────────────────────────────────────────
+
+$Script:JunkDatabase = @{
+    "Wondershare"             = "Aggressive bloatware, bundles unwanted software, hard to fully uninstall"
+    "Wondershare Filmora"     = "Video editor that installs background services and is hard to remove"
+    "McAfee WebAdvisor"       = "Unnecessary browser extension, slows browsing, redundant with modern browsers"
+    "McAfee LiveSafe"         = "Pre-installed antivirus, Windows Defender is sufficient for most users"
+    "McAfee Total Protection" = "Bundled antivirus, often comes pre-installed, Windows Defender works fine"
+    "Norton 360"              = "Bundled antivirus with aggressive upselling, Defender is enough"
+    "Norton Security"         = "Legacy antivirus, often pre-installed, resource-heavy"
+    "WildTangent Games"       = "Pre-installed game portal, takes space and runs background services"
+    "Candy Crush"             = "Pre-installed game, reinstalls itself after Windows updates"
+    "Candy Crush Saga"        = "Promotional game installed by Windows, safe to remove"
+    "Candy Crush Friends"     = "Another promotional game installed by Windows"
+    "Disney Magic Kingdoms"   = "Pre-installed promotional game"
+    "Bubble Witch"            = "Pre-installed promotional game"
+    "March of Empires"        = "Pre-installed promotional game"
+    "Dolby Access"            = "Audio app, only needed if you use Dolby Atmos headphones"
+    "MuseHub"                 = "Muse Group music software, runs background service, rarely needed"
+    "CyberLink"               = "Pre-installed media suite, large footprint, VLC is a better alternative"
+    "CyberLink PowerDVD"      = "DVD player software, unnecessary if you use VLC"
+    "CyberLink PhotoDirector" = "Photo editor bundle, often unused"
+    "Bonjour"                 = "Apple network discovery, only needed for iTunes/AirPlay"
+    "Apple Software Update"   = "Nags for updates even if you don't use Apple products"
+    "HP Smart"                = "Printer app, you can print without it via Windows settings"
+    "HP Wolf Security"        = "HP security suite, redundant with Windows Defender"
+    "Dropbox"                 = "Cloud sync, only needed if you actively use Dropbox (uses RAM in background)"
+    "ExpressVPN"              = "VPN trial, pre-installed on some machines"
+    "Xaeon"                   = "Trading/crypto app, can be 40GB+, often installed and forgotten"
+    "Coupon Printer"          = "Adware-adjacent coupon software"
+    "Ask Toolbar"             = "Browser toolbar, adware, slows browsing"
+    "Avast Free Antivirus"    = "Third-party AV, collects browsing data, Defender is sufficient"
+    "AVG AntiVirus"           = "Same company as Avast, same data collection concerns"
+    "CCleaner"                = "Registry cleaner of dubious value, was compromised in 2017"
+    "Opera GX"                = "Gaming browser often installed via bundles, resource-heavy"
+    "ByteFence"               = "PUP (potentially unwanted program) often bundled with downloads"
+    "Segurazo"                = "Fake antivirus, considered PUP/adware"
+    "PC Accelerate"           = "Fake system optimizer, PUP"
+    "Driver Booster"          = "Driver updater of dubious value, Windows Update handles drivers"
+    "IObit"                   = "System utilities with aggressive ads and bundled software"
+}
+
+function Invoke-JunkDetector {
+    Write-Host ""
+    Write-Host "  JUNK APP DETECTOR" -ForegroundColor Green
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Log "=== Junk App Detector Started ==="
+
+    Write-Status "Scanning installed apps against known junk database ($($Script:JunkDatabase.Count) entries)..." "Info"
+    Write-Host ""
+
+    $regPaths = @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )
+
+    $matches = [System.Collections.ArrayList]@()
+
+    foreach ($regPath in $regPaths) {
+        Get-ItemProperty $regPath -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName } |
+            ForEach-Object {
+                $appName = $_.DisplayName
+                $appSize = if ($_.EstimatedSize) { [long]($_.EstimatedSize) * 1KB } else { 0 }
+
+                foreach ($junkName in $Script:JunkDatabase.Keys) {
+                    if ($appName -match [Regex]::Escape($junkName)) {
+                        # Avoid duplicate matches
+                        $existing = $matches | Where-Object { $_.AppName -eq $appName }
+                        if (-not $existing) {
+                            [void]$matches.Add([PSCustomObject]@{
+                                AppName  = $appName
+                                JunkName = $junkName
+                                Reason   = $Script:JunkDatabase[$junkName]
+                                Size     = $appSize
+                                Version  = $_.DisplayVersion
+                            })
+                        }
+                        break
+                    }
+                }
+            }
+    }
+
+    if ($matches.Count -eq 0) {
+        Write-Host ""
+        Write-Status "No known junk apps found. Your system is clean!" "Success"
+        Write-Log "=== Junk App Detector Finished (0 matches) ==="
+        return
+    }
+
+    $sorted = $matches | Sort-Object Size -Descending
+    $totalJunkSize = ($sorted | Measure-Object -Property Size -Sum).Sum
+
+    Write-Host ("  {0,-4} {1,10} {2}" -f "#", "Size", "Application") -ForegroundColor White
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+
+    $num = 1
+    foreach ($m in $sorted) {
+        $sizeStr = if ($m.Size -gt 0) { (Format-Size $m.Size).PadLeft(10) } else { "??".PadLeft(10) }
+        $sizeColor = if ($m.Size -ge 1GB) { "Red" } elseif ($m.Size -ge 100MB) { "Yellow" } else { "White" }
+
+        Write-Host ("  {0,-4} " -f "$num.") -NoNewline -ForegroundColor White
+        Write-Host "$sizeStr  " -NoNewline -ForegroundColor $sizeColor
+        Write-Host $m.AppName -ForegroundColor Red
+        Write-Host "         Reason: $($m.Reason)" -ForegroundColor Gray
+
+        Write-Log "Junk: $($m.AppName) | $(Format-Size $m.Size) | $($m.Reason)"
+        $num++
+    }
+
+    Write-Host ""
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Host "  Found: $($sorted.Count) junk/bloatware apps" -ForegroundColor Red
+    if ($totalJunkSize -gt 0) {
+        Write-Host "  Space used by junk: ~$(Format-Size $totalJunkSize)" -ForegroundColor Yellow
+    }
+    Write-Host ""
+
+    # Let user open Add/Remove Programs
+    Write-Host "  Type a number to open its uninstall page, or press Enter to go back." -ForegroundColor White
+    Write-Host ""
+
+    while ($true) {
+        $input = Read-Host "  Uninstall app #"
+        if ([string]::IsNullOrWhiteSpace($input)) { break }
+
+        $pick = 0
+        if (-not [int]::TryParse($input, [ref]$pick) -or $pick -lt 1 -or $pick -gt $sorted.Count) {
+            Write-Status "Enter a number 1-$($sorted.Count), or press Enter." "Warning"
+            continue
+        }
+
+        $target = $sorted[$pick - 1]
+        Write-Status "Opening Windows Apps settings to uninstall '$($target.AppName)'..." "Info"
+        Start-Process "ms-settings:appsfeatures"
+        Write-Host "  Search for: $($target.AppName)" -ForegroundColor Yellow
+        Write-Host ""
+    }
+
+    Write-Log "=== Junk App Detector Finished ==="
+}
+
+# ── Cleanup Profiles ──────────────────────────────────────────────────────────
+
+function Invoke-ProfileManager {
+    Write-Host ""
+    Write-Host "  CLEANUP PROFILES" -ForegroundColor Green
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Log "=== Cleanup Profiles ==="
+
+    $data = Get-CleanOSData
+
+    # Built-in presets
+    $builtinProfiles = @(
+        [PSCustomObject]@{ Name = "Gaming PC";          Tasks = @(1,6,7,9,12);  Desc = "Quick Clean + App Graveyard + Startup Manager + Insights + Health" }
+        [PSCustomObject]@{ Name = "Developer Machine";  Tasks = @(1,2,7,10,12); Desc = "Quick + Dev Clean + Startup Manager + Duplicates + Health" }
+        [PSCustomObject]@{ Name = "Office PC";          Tasks = @(1,10,11,12);  Desc = "Quick Clean + Duplicates + Forgotten Files + Health" }
+    )
+
+    while ($true) {
+        Write-Host ""
+        Write-Host "  Available Profiles:" -ForegroundColor White
+        Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+        Write-Host ""
+
+        # Show built-in profiles
+        $allProfiles = [System.Collections.ArrayList]@()
+        $idx = 1
+        foreach ($p in $builtinProfiles) {
+            Write-Host ("    {0,-4} {1,-24} {2}" -f "$idx.", $p.Name, $p.Desc) -ForegroundColor Cyan
+            [void]$allProfiles.Add($p)
+            $idx++
+        }
+
+        # Show user-saved profiles
+        if ($data.profiles -and $data.profiles.Count -gt 0) {
+            Write-Host "" -ForegroundColor DarkGray
+            Write-Host "  Custom Profiles:" -ForegroundColor White
+            foreach ($p in $data.profiles) {
+                $taskList = ($p.Tasks -join ", ")
+                Write-Host ("    {0,-4} {1,-24} Tasks: {2}" -f "$idx.", $p.Name, $taskList) -ForegroundColor Yellow
+                [void]$allProfiles.Add($p)
+                $idx++
+            }
+        }
+
+        Write-Host ""
+        Write-Host "    S.   Save current cleanup as a new profile" -ForegroundColor DarkGray
+        Write-Host "    D.   Delete a custom profile" -ForegroundColor DarkGray
+        Write-Host ""
+
+        $choice = Read-Host "  Run profile # (or S/D/Enter to go back)"
+        if ([string]::IsNullOrWhiteSpace($choice)) { break }
+
+        # Save new profile
+        if ($choice -match '^[Ss]') {
+            Write-Host ""
+            $profileName = Read-Host "  Profile name"
+            if ([string]::IsNullOrWhiteSpace($profileName)) { continue }
+
+            Write-Host "  Enter task numbers to include (comma-separated, e.g. 1,2,7,12):" -ForegroundColor Gray
+            $taskInput = Read-Host "  Tasks"
+            $taskNums = $taskInput -split '[,\s]+' | ForEach-Object { $_.Trim() } |
+                Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ }
+
+            if ($taskNums.Count -eq 0) {
+                Write-Status "No valid task numbers entered." "Warning"
+                continue
+            }
+
+            $newProfile = [PSCustomObject]@{ Name = $profileName; Tasks = @($taskNums) }
+            $profiles = [System.Collections.ArrayList]@()
+            if ($data.profiles) { foreach ($p in $data.profiles) { [void]$profiles.Add($p) } }
+            [void]$profiles.Add($newProfile)
+            $data.profiles = @($profiles)
+            Save-CleanOSData $data
+
+            Write-Status "Profile '$profileName' saved with tasks: $($taskNums -join ', ')" "Success"
+            Write-Log "Profile saved: $profileName = [$($taskNums -join ', ')]"
+            continue
+        }
+
+        # Delete a profile
+        if ($choice -match '^[Dd]') {
+            if (-not $data.profiles -or $data.profiles.Count -eq 0) {
+                Write-Status "No custom profiles to delete." "Warning"
+                continue
+            }
+            $delInput = Read-Host "  Delete profile # (custom profiles start at $($builtinProfiles.Count + 1))"
+            $delIdx = 0
+            if ([int]::TryParse($delInput, [ref]$delIdx)) {
+                $customIdx = $delIdx - $builtinProfiles.Count - 1
+                if ($customIdx -ge 0 -and $customIdx -lt $data.profiles.Count) {
+                    $delName = $data.profiles[$customIdx].Name
+                    $profiles = [System.Collections.ArrayList]@($data.profiles)
+                    $profiles.RemoveAt($customIdx)
+                    $data.profiles = @($profiles)
+                    Save-CleanOSData $data
+                    Write-Status "Deleted profile '$delName'." "Success"
+                } else {
+                    Write-Status "Cannot delete built-in profiles." "Warning"
+                }
+            }
+            continue
+        }
+
+        # Run a profile
+        $pick = 0
+        if ([int]::TryParse($choice, [ref]$pick) -and $pick -ge 1 -and $pick -le $allProfiles.Count) {
+            $profile = $allProfiles[$pick - 1]
+            Write-Host ""
+            Write-Status "Running profile: $($profile.Name)" "Info"
+            Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+
+            $taskMap = @{
+                1  = { Invoke-QuickClean }
+                2  = { Invoke-DevClean }
+                3  = { Invoke-DeepScan }
+                4  = { Invoke-FullReport }
+                5  = { Invoke-SystemInfo }
+                6  = { Invoke-AppGraveyardScan }
+                7  = { Invoke-StartupScan }
+                8  = { Invoke-ScheduleWeeklyClean }
+                9  = { Invoke-SmartInsights }
+                10 = { Invoke-DuplicateFinder }
+                11 = { Invoke-LargeFileScan }
+                12 = { Invoke-HealthScore }
+                13 = { Invoke-JunkDetector }
+            }
+
+            foreach ($taskNum in $profile.Tasks) {
+                if ($taskMap.ContainsKey($taskNum)) {
+                    & $taskMap[$taskNum]
+                    Write-Host ""
+                    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+                }
+            }
+
+            Write-Status "Profile '$($profile.Name)' complete." "Success"
+            Write-Log "Ran profile: $($profile.Name) [$($profile.Tasks -join ', ')]"
+            break
+        }
+    }
+
+    Write-Log "=== Cleanup Profiles Finished ==="
+}
+
+# ── Telegram Setup ────────────────────────────────────────────────────────────
+
+function Invoke-TelegramSetup {
+    Write-Host ""
+    Write-Host "  TELEGRAM NOTIFICATIONS" -ForegroundColor Green
+    Write-Host "  $Script:Separator" -ForegroundColor DarkGray
+    Write-Log "=== Telegram Setup ==="
+
+    $data = Get-CleanOSData
+    $currentToken  = Unprotect-String $data.telegramToken
+    $currentChatId = Unprotect-String $data.telegramChatId
+
+    $isConfigured = ($currentToken -and $currentChatId)
+
+    if ($isConfigured) {
+        $maskedToken = $currentToken.Substring(0, [Math]::Min(10, $currentToken.Length)) + "..."
+        Write-Status "Telegram is configured." "Success"
+        Write-Host "    Bot token: $maskedToken" -ForegroundColor Gray
+        Write-Host "    Chat ID:   $currentChatId" -ForegroundColor Gray
+        Write-Host ""
+
+        Write-Host "    1.  Send a test message" -ForegroundColor Cyan
+        Write-Host "    2.  Reconfigure" -ForegroundColor Yellow
+        Write-Host "    3.  Remove credentials" -ForegroundColor Red
+        Write-Host ""
+        $action = Read-Host "  Choose (1/2/3, or Enter to go back)"
+
+        switch ($action) {
+            "1" {
+                $testMsg = "<b>CleanOS Test</b>`nHost: <code>$env:COMPUTERNAME</code>`nTime: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`nStatus: Working!"
+                if (Send-TelegramMessage $testMsg) {
+                    Write-Status "Test message sent! Check your Telegram." "Success"
+                } else {
+                    Write-Status "Failed to send. Check your bot token and chat ID." "Error"
+                }
+                return
+            }
+            "2" { <# Fall through to setup below #> }
+            "3" {
+                $data.telegramToken  = ""
+                $data.telegramChatId = ""
+                Save-CleanOSData $data
+                Write-Status "Telegram credentials removed." "Success"
+                return
+            }
+            default { return }
+        }
+    }
+
+    # Setup flow
+    Write-Host ""
+    Write-Host "  To set up Telegram notifications:" -ForegroundColor White
+    Write-Host "    1. Message @BotFather on Telegram, create a bot, copy the token" -ForegroundColor Gray
+    Write-Host "    2. Message @userinfobot to get your Chat ID" -ForegroundColor Gray
+    Write-Host ""
+
+    $token = Read-Host "  Enter Bot Token"
+    if ([string]::IsNullOrWhiteSpace($token)) {
+        Write-Status "Setup cancelled." "Info"
+        return
+    }
+
+    $chatId = Read-Host "  Enter Chat ID"
+    if ([string]::IsNullOrWhiteSpace($chatId)) {
+        Write-Status "Setup cancelled." "Info"
+        return
+    }
+
+    # Store encrypted
+    $data.telegramToken  = Protect-String $token
+    $data.telegramChatId = Protect-String $chatId
+    Save-CleanOSData $data
+
+    Write-Status "Credentials saved (encrypted)." "Success"
+
+    # Test
+    $testMsg = "<b>CleanOS Connected!</b>`nHost: <code>$env:COMPUTERNAME</code>`nTelegram alerts are now active."
+    if (Send-TelegramMessage $testMsg) {
+        Write-Status "Test message sent! Check your Telegram." "Success"
+    } else {
+        Write-Status "Could not send test message. Please verify your token and chat ID." "Error"
+    }
+
+    Write-Log "=== Telegram Setup Finished ==="
 }
 
 # ── Main Menu ──────────────────────────────────────────────────────────────────
@@ -1915,6 +2475,13 @@ function Show-Menu {
     Write-Host "Large files untouched for 180+ days" -ForegroundColor Gray
     Write-Host "   12.  Health Score        " -NoNewline -ForegroundColor White
     Write-Host "Rate your system 0-100 with grade" -ForegroundColor Gray
+    Write-Host "  ── Community (v3.0) ──────────────────────────────────────" -ForegroundColor DarkGray
+    Write-Host "   13.  Junk Detector       " -NoNewline -ForegroundColor Red
+    Write-Host "Scan for known bloatware and junk apps" -ForegroundColor Gray
+    Write-Host "   14.  Cleanup Profiles    " -NoNewline -ForegroundColor Blue
+    Write-Host "Save, load, and run named cleanup presets" -ForegroundColor Gray
+    Write-Host "   15.  Telegram Setup      " -NoNewline -ForegroundColor DarkCyan
+    Write-Host "Configure Telegram alerts for cleanup reports" -ForegroundColor Gray
     Write-Host "  ──────────────────────────────────────────────────────────" -ForegroundColor DarkGray
     Write-Host "    0.  Exit" -ForegroundColor DarkGray
     Write-Host ""
@@ -1937,7 +2504,7 @@ function Start-CleanOS {
 
     while ($true) {
         Show-Menu
-        $choice = Read-Host "  Enter choice (0-12)"
+        $choice = Read-Host "  Enter choice (0-15)"
         Write-Host ""
 
         switch ($choice) {
@@ -1953,6 +2520,9 @@ function Start-CleanOS {
             "10" { Invoke-DuplicateFinder }
             "11" { Invoke-LargeFileScan }
             "12" { Invoke-HealthScore }
+            "13" { Invoke-JunkDetector }
+            "14" { Invoke-ProfileManager }
+            "15" { Invoke-TelegramSetup }
             "0"  {
                 Write-Status "Thanks for using CleanOS. Stay clean!" "Success"
                 Write-Log "=== CleanOS exited ==="
@@ -1960,7 +2530,7 @@ function Start-CleanOS {
                 return
             }
             default {
-                Write-Status "Invalid choice. Enter 0-12." "Warning"
+                Write-Status "Invalid choice. Enter 0-15." "Warning"
             }
         }
 
